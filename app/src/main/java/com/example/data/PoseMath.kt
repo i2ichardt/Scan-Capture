@@ -324,5 +324,50 @@ class PoseHistoryBuffer(private val maxEntries: Int = 90) {
         }
         return fallbackPose
     }
+
+    /**
+     * Interpolates a pose only if [targetTimestampNs] is cleanly bounded within recent history
+     * without crossing a gap larger than [maxBracketGapNs] (e.g. pause, tracking loss, or hitch).
+     * Returns null when no trustworthy pose exists so stale depth never stamps dots in mid-air.
+     */
+    @Synchronized
+    fun tryInterpolateAt(
+        targetTimestampNs: Long,
+        maxBracketGapNs: Long = 200_000_000L,
+        maxEdgeDeltaNs: Long = 120_000_000L,
+    ): PoseData? {
+        if (count == 0) return null
+        val firstIdx = head
+        val lastIdx = (head + count - 1) % maxEntries
+        val firstTs = timestamps[firstIdx]
+        val lastTs = timestamps[lastIdx]
+        if (targetTimestampNs < firstTs) {
+            return if (firstTs - targetTimestampNs <= maxEdgeDeltaNs) poses[firstIdx] else null
+        }
+        if (targetTimestampNs > lastTs) {
+            return if (targetTimestampNs - lastTs <= maxEdgeDeltaNs) poses[lastIdx] else null
+        }
+
+        var prevTs = firstTs
+        var prevPose = poses[firstIdx] ?: return null
+        for (i in 1 until count) {
+            val idx = (head + i) % maxEntries
+            val currTs = timestamps[idx]
+            val currPose = poses[idx] ?: continue
+            if (targetTimestampNs <= currTs) {
+                val spanNs = currTs - prevTs
+                if (spanNs > maxBracketGapNs) return null
+                val frac = if (spanNs > 0L) {
+                    ((targetTimestampNs - prevTs).toDouble() / spanNs.toDouble()).toFloat()
+                } else {
+                    0f
+                }
+                return PoseData.interpolate(prevPose, currPose, frac)
+            }
+            prevTs = currTs
+            prevPose = currPose
+        }
+        return poses[lastIdx]
+    }
 }
 

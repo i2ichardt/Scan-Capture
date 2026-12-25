@@ -1,7 +1,9 @@
 package com.example.ar
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -15,6 +17,7 @@ import android.hardware.camera2.params.TonemapCurve
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import androidx.core.content.ContextCompat
 import com.google.ar.core.Session
 import com.google.ar.core.SharedCamera
 import java.util.concurrent.Executor
@@ -42,6 +45,7 @@ class SharedCameraManager(
     private val onFallbackRequired: (reason: String) -> Unit,
 ) {
     private val lock = Any()
+    private var openGeneration: Long = 0L
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
 
@@ -52,6 +56,8 @@ class SharedCameraManager(
 
     private var supportsEdgeModeOff: Boolean = false
     private var supportsContrastTonemap: Boolean = false
+    private var supportsVideoStabOff: Boolean = false
+    private var supportsOpticalStabOff: Boolean = false
     private var isOpeningOrOpen: Boolean = false
 
     @Volatile
@@ -90,29 +96,55 @@ class SharedCameraManager(
 
     @SuppressLint("MissingPermission")
     fun open(arSession: Session) {
+        val gen: Long
         synchronized(lock) {
             if (isOpeningOrOpen) return
             isOpeningOrOpen = true
             isStreaming = false
+            openGeneration++
+            gen = openGeneration
+        }
+
+        val hasCameraPerm = try {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+        if (!hasCameraPerm) {
+            failAndClose("Camera permission not granted", gen)
+            return
         }
 
         try {
             val thread = HandlerThread("ScanCapture-Camera2").also { it.start() }
             val handler = Handler(thread.looper)
-            synchronized(lock) {
-                backgroundThread = thread
-                backgroundHandler = handler
+            val stillCurrent = synchronized(lock) {
+                if (gen != openGeneration) {
+                    false
+                } else {
+                    backgroundThread = thread
+                    backgroundHandler = handler
+                    true
+                }
+            }
+            if (!stillCurrent) {
+                try {
+                    thread.quitSafely()
+                } catch (_: Throwable) {
+                }
+                return
             }
 
             val sc = arSession.sharedCamera
             val cameraId = arSession.cameraConfig.cameraId
             val cameraManager = context.getSystemService(CameraManager::class.java)
             if (cameraManager == null) {
-                failAndClose("CameraManager unavailable")
+                failAndClose("CameraManager unavailable", gen)
                 return
             }
 
-            // Probe Camera2 hardware support for EDGE_MODE_OFF & fixed TONEMAP_MODE_CONTRAST_CURVE
+            // Probe Camera2 hardware support for EDGE_MODE_OFF, fixed tonemap, and disabling EIS/OIS
             try {
                 val chars = cameraManager.getCameraCharacteristics(cameraId)
                 val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
@@ -120,14 +152,28 @@ class SharedCameraManager(
                 val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
                 supportsContrastTonemap =
                     tonemapModes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true
-            } catch (_: Exception) {
+                val videoStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                supportsVideoStabOff =
+                    videoStabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true
+                val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                supportsOpticalStabOff =
+                    oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true
+            } catch (_: Throwable) {
                 supportsEdgeModeOff = false
                 supportsContrastTonemap = false
+                supportsVideoStabOff = false
+                supportsOpticalStabOff = false
             }
 
-            synchronized(lock) {
-                sharedCamera = sc
+            val registered = synchronized(lock) {
+                if (gen != openGeneration) {
+                    false
+                } else {
+                    sharedCamera = sc
+                    true
+                }
             }
+            if (!registered) return
 
             // Register empty app surfaces list (ARCore delivers full-res CPU images via frame.acquireCameraImage)
             sc.setAppSurfaces(cameraId, emptyList())
@@ -135,39 +181,73 @@ class SharedCameraManager(
             val wrappedDeviceCallback = sc.createARDeviceStateCallback(
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        synchronized(lock) {
-                            cameraDevice = camera
+                        val active = synchronized(lock) {
+                            if (gen != openGeneration) {
+                                false
+                            } else {
+                                cameraDevice = camera
+                                true
+                            }
                         }
-                        createCaptureSessionInternal(camera, sc, handler)
+                        if (!active) {
+                            try {
+                                camera.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
+                        }
+                        createCaptureSessionInternal(camera, sc, handler, gen)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
+                        val active = synchronized(lock) { gen == openGeneration }
+                        if (!active) {
+                            try {
+                                camera.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
+                        }
                         close()
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        failAndClose("Camera2 device error ($error)")
+                        val active = synchronized(lock) { gen == openGeneration }
+                        if (!active) {
+                            try {
+                                camera.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
+                        }
+                        failAndClose("Camera2 device error ($error)", gen)
                     }
                 },
                 handler,
             )
 
             cameraManager.openCamera(cameraId, wrappedDeviceCallback, handler)
-        } catch (e: Exception) {
-            failAndClose(e.message ?: "Unable to open Shared Camera")
+        } catch (t: Throwable) {
+            failAndClose(t.message ?: "Unable to open Shared Camera", gen)
         }
+    }
+
+    private fun isGenerationCurrent(gen: Long): Boolean = synchronized(lock) {
+        gen == openGeneration && isOpeningOrOpen
     }
 
     private fun createCaptureSessionInternal(
         camera: CameraDevice,
         sc: SharedCamera,
         handler: Handler,
+        gen: Long,
     ) {
+        if (!isGenerationCurrent(gen)) return
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             val arSurfaces = sc.arCoreSurfaces
             if (arSurfaces.isEmpty()) {
-                failAndClose("ARCore returned no Shared Camera surfaces")
+                failAndClose("ARCore returned no Shared Camera surfaces", gen)
                 return
             }
             for (surface in arSurfaces) {
@@ -175,29 +255,55 @@ class SharedCameraManager(
             }
             applyPhotogrammetryCaptureControls(builder, lockAeAwb = false)
 
-            synchronized(lock) {
-                previewBuilder = builder
+            val stored = synchronized(lock) {
+                if (gen != openGeneration) {
+                    false
+                } else {
+                    previewBuilder = builder
+                    true
+                }
             }
+            if (!stored) return
 
             val wrappedSessionCallback = sc.createARSessionStateCallback(
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        synchronized(lock) {
-                            captureSession = session
+                        val active = synchronized(lock) {
+                            if (gen != openGeneration || !isOpeningOrOpen) {
+                                false
+                            } else {
+                                captureSession = session
+                                true
+                            }
+                        }
+                        if (!active) {
+                            try {
+                                session.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
                         }
                         try {
                             session.setRepeatingRequest(builder.build(), captureCallback, handler)
-                            isStreaming = true
-                            lockState = ExposureLockState.SETTLING
+                            val stillActive = synchronized(lock) {
+                                if (gen != openGeneration || !isOpeningOrOpen) {
+                                    false
+                                } else {
+                                    isStreaming = true
+                                    lockState = ExposureLockState.SETTLING
+                                    true
+                                }
+                            }
+                            if (!stillActive) return
                             onLockStateChanged(ExposureLockState.SETTLING)
                             onCameraStreaming()
-                        } catch (e: Exception) {
-                            failAndClose("Failed starting Camera2 repeating request: ${e.message}")
+                        } catch (t: Throwable) {
+                            failAndClose("Failed starting Camera2 repeating request: ${t.message}", gen)
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        failAndClose("Camera2 capture session configuration failed")
+                        failAndClose("Camera2 capture session configuration failed", gen)
                     }
                 },
                 handler,
@@ -205,7 +311,14 @@ class SharedCameraManager(
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val outputs = arSurfaces.map { OutputConfiguration(it) }
-                val executor = Executor { cmd -> handler.post(cmd) }
+                val executor = Executor { cmd ->
+                    try {
+                        if (isGenerationCurrent(gen)) {
+                            handler.post(cmd)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
                 val sessionConfig = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
                     outputs,
@@ -217,8 +330,8 @@ class SharedCameraManager(
                 @Suppress("DEPRECATION")
                 camera.createCaptureSession(arSurfaces, wrappedSessionCallback, handler)
             }
-        } catch (e: Exception) {
-            failAndClose("Shared Camera session error: ${e.message}")
+        } catch (t: Throwable) {
+            failAndClose("Shared Camera session error: ${t.message}", gen)
         }
     }
 
@@ -227,22 +340,40 @@ class SharedCameraManager(
      * then locks both CONTROL_AE_LOCK and CONTROL_AWB_LOCK for the remainder of the scan.
      */
     fun settleThenLockExposure(settleDurationMs: Long = SETTLE_DURATION_MS) {
-        val handler = synchronized(lock) { backgroundHandler } ?: return
-        handler.post {
-            cancelPendingLockOnHandler(handler)
-            applyLockFlagOnHandler(lockAeAwb = false, handler = handler)
-            lockState = ExposureLockState.SETTLING
-            onLockStateChanged(ExposureLockState.SETTLING)
+        val (handler, gen) = synchronized(lock) {
+            if (!isOpeningOrOpen) return
+            (backgroundHandler ?: return) to openGeneration
+        }
+        try {
+            handler.post {
+                if (!isGenerationCurrent(gen)) return@post
+                cancelPendingLockOnHandler(handler)
+                applyLockFlagOnHandler(lockAeAwb = false, handler = handler, gen = gen)
+                lockState = ExposureLockState.SETTLING
+                onLockStateChanged(ExposureLockState.SETTLING)
 
-            val lockTask = Runnable {
-                applyLockFlagOnHandler(lockAeAwb = true, handler = handler)
-                lockState = ExposureLockState.LOCKED
-                onLockStateChanged(ExposureLockState.LOCKED)
+                val lockTask = Runnable {
+                    if (!isGenerationCurrent(gen)) return@Runnable
+                    applyLockFlagOnHandler(lockAeAwb = true, handler = handler, gen = gen)
+                    lockState = ExposureLockState.LOCKED
+                    onLockStateChanged(ExposureLockState.LOCKED)
+                }
+                val scheduled = synchronized(lock) {
+                    if (gen != openGeneration || !isOpeningOrOpen) {
+                        false
+                    } else {
+                        pendingLockRunnable = lockTask
+                        true
+                    }
+                }
+                if (scheduled) {
+                    try {
+                        handler.postDelayed(lockTask, settleDurationMs)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
-            synchronized(lock) {
-                pendingLockRunnable = lockTask
-            }
-            handler.postDelayed(lockTask, settleDurationMs)
+        } catch (_: Throwable) {
         }
     }
 
@@ -250,12 +381,19 @@ class SharedCameraManager(
      * Releases AE/AWB lock when idle (not recording) so preview adapts naturally before next scan.
      */
     fun unlockForIdlePreview() {
-        val handler = synchronized(lock) { backgroundHandler } ?: return
-        handler.post {
-            cancelPendingLockOnHandler(handler)
-            applyLockFlagOnHandler(lockAeAwb = false, handler = handler)
-            lockState = ExposureLockState.SETTLING
-            onLockStateChanged(ExposureLockState.SETTLING)
+        val (handler, gen) = synchronized(lock) {
+            if (!isOpeningOrOpen) return
+            (backgroundHandler ?: return) to openGeneration
+        }
+        try {
+            handler.post {
+                if (!isGenerationCurrent(gen)) return@post
+                cancelPendingLockOnHandler(handler)
+                applyLockFlagOnHandler(lockAeAwb = false, handler = handler, gen = gen)
+                lockState = ExposureLockState.SETTLING
+                onLockStateChanged(ExposureLockState.SETTLING)
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -266,17 +404,22 @@ class SharedCameraManager(
             r
         }
         if (existing != null) {
-            handler.removeCallbacks(existing)
+            try {
+                handler.removeCallbacks(existing)
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun applyLockFlagOnHandler(lockAeAwb: Boolean, handler: Handler) {
-        val session = synchronized(lock) { captureSession } ?: return
-        val builder = synchronized(lock) { previewBuilder } ?: return
+    private fun applyLockFlagOnHandler(lockAeAwb: Boolean, handler: Handler, gen: Long) {
+        val (session, builder) = synchronized(lock) {
+            if (gen != openGeneration || !isOpeningOrOpen) return
+            (captureSession ?: return) to (previewBuilder ?: return)
+        }
         try {
             applyPhotogrammetryCaptureControls(builder, lockAeAwb)
             session.setRepeatingRequest(builder.build(), captureCallback, handler)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -290,6 +433,18 @@ class SharedCameraManager(
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, lockAeAwb)
 
+        if (supportsVideoStabOff) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+            )
+        }
+        if (supportsOpticalStabOff) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+            )
+        }
         if (supportsEdgeModeOff) {
             builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         }
@@ -305,20 +460,28 @@ class SharedCameraManager(
             request: CaptureRequest,
             result: TotalCaptureResult,
         ) {
-            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-            if (expNs != null && expNs > 0L) {
-                latestExposureTimeNs = expNs
-            }
-            if (iso != null && iso > 0) {
-                latestIso = iso
+            try {
+                val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                if (expNs != null && expNs > 0L) {
+                    latestExposureTimeNs = expNs
+                }
+                if (iso != null && iso > 0) {
+                    latestIso = iso
+                }
+            } catch (_: Throwable) {
             }
         }
     }
 
-    private fun failAndClose(reason: String) {
+    private fun failAndClose(reason: String, gen: Long) {
+        val shouldNotify = synchronized(lock) { gen == openGeneration }
+        if (!shouldNotify) return
         close()
-        onFallbackRequired(reason)
+        try {
+            onFallbackRequired(reason)
+        } catch (_: Throwable) {
+        }
     }
 
     fun close() {
@@ -329,6 +492,7 @@ class SharedCameraManager(
         val pendingTask: Runnable?
 
         synchronized(lock) {
+            openGeneration++
             isStreaming = false
             isOpeningOrOpen = false
             sessionToClose = captureSession
@@ -346,23 +510,26 @@ class SharedCameraManager(
         }
 
         if (handlerToClear != null && pendingTask != null) {
-            handlerToClear.removeCallbacks(pendingTask)
+            try {
+                handlerToClear.removeCallbacks(pendingTask)
+            } catch (_: Throwable) {
+            }
         }
         try {
             sessionToClose?.stopRepeating()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             sessionToClose?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             deviceToClose?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             threadToStop?.quitSafely()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 

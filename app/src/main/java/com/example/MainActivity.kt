@@ -89,6 +89,9 @@ fun ScanCaptureRoot(
         )
     }
     var locationPromptAttempted by remember { mutableStateOf(false) }
+    var isLocationPromptInFlight by remember {
+        mutableStateOf(hasCameraPermission && !hasFineLocationPermission)
+    }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -96,12 +99,16 @@ fun ScanCaptureRoot(
         hasFineLocationPermission = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
+        isLocationPromptInFlight = false
         viewModel.arController.onLocationPermissionChanged()
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        if (granted && !hasFineLocationPermission && !locationPromptAttempted) {
+            isLocationPromptInFlight = true
+        }
         hasCameraPermission = granted
     }
 
@@ -125,7 +132,11 @@ fun ScanCaptureRoot(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri: Uri? ->
         if (uri != null) {
-            val stream = context.contentResolver.openOutputStream(uri)
+            val stream = try {
+                context.contentResolver.openOutputStream(uri)
+            } catch (_: Exception) {
+                null
+            }
             viewModel.exportPendingScanZip(stream)
         } else {
             viewModel.pendingZipScan = null
@@ -135,21 +146,31 @@ fun ScanCaptureRoot(
     // Request camera permission automatically on first launch
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            try {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: Exception) {
+            }
         }
     }
 
     // Request precise location permission once after camera permission is granted.
-    // Scanning continues normally if the user refuses.
+    // ARCore/Shared Camera startup is deferred until this dialog closes to avoid ON_PAUSE races.
     LaunchedEffect(hasCameraPermission) {
         if (hasCameraPermission && !hasFineLocationPermission && !locationPromptAttempted) {
             locationPromptAttempted = true
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
+            isLocationPromptInFlight = true
+            try {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                    )
                 )
-            )
+            } catch (_: Exception) {
+                isLocationPromptInFlight = false
+            }
+        } else if (hasFineLocationPermission || locationPromptAttempted) {
+            isLocationPromptInFlight = false
         }
     }
 
@@ -178,7 +199,10 @@ fun ScanCaptureRoot(
         } else {
             null
         }
-        folderPickerLauncher.launch(initialUri)
+        try {
+            folderPickerLauncher.launch(initialUri)
+        } catch (_: Exception) {
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -188,16 +212,23 @@ fun ScanCaptureRoot(
                     arController = viewModel.arController,
                     hudState = hudState,
                     hasCameraPermission = hasCameraPermission,
+                    deferArSessionStart = isLocationPromptInFlight,
                     isVerifying = isVerifying,
                     onRequestCameraPermission = {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        try {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        } catch (_: Exception) {
+                        }
                     },
                     onOpenAppSettings = {
-                        val intent = Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.fromParts("package", context.packageName, null),
-                        )
-                        context.startActivity(intent)
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            )
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
                     },
                     onRetryArCoreInstall = {
                         if (activity != null) {
@@ -233,7 +264,11 @@ fun ScanCaptureRoot(
                     onRenameScan = { scan, newName -> viewModel.renameScan(scan, newName) },
                     onExportZip = { scan ->
                         viewModel.pendingZipScan = scan
-                        createZipLauncher.launch("${scan.name}.zip")
+                        try {
+                            createZipLauncher.launch("${scan.name}.zip")
+                        } catch (_: Exception) {
+                            viewModel.pendingZipScan = null
+                        }
                     },
                     onDeleteScan = { scan -> viewModel.deleteScan(scan) },
                     onBack = { viewModel.navigateBack() },

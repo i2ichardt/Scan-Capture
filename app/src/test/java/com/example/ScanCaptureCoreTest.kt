@@ -907,6 +907,65 @@ class ScanCaptureCoreTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun poseHistoryBoundedInterpolationRejectsGapsAndStaleTimestamps() {
+        val history = PoseHistoryBuffer(maxEntries = 30)
+        // Normal 50 ms spacing along +X
+        history.record(1_000_000_000L, PoseData(0.0f, 0f, 0f, 0f, 0f, 0f, 1f))
+        history.record(1_050_000_000L, PoseData(0.05f, 0f, 0f, 0f, 0f, 0f, 1f))
+        // 2-second tracking pause/reset jump to x = 4.0 m
+        history.record(3_050_000_000L, PoseData(4.0f, 0f, 0f, 0f, 0f, 0f, 1f))
+        history.record(3_100_000_000L, PoseData(4.05f, 0f, 0f, 0f, 0f, 0f, 1f))
+
+        // Inside valid 50 ms bracket -> interpolated accurately
+        val ok = history.tryInterpolateAt(1_025_000_000L)
+        assertEquals(0.025f, ok?.tx ?: -1f, 1e-4f)
+
+        // Inside 2-second gap -> MUST return null instead of bogus mid-air pose!
+        assertNull("Must reject interpolation across >200 ms gap", history.tryInterpolateAt(2_970_000_000L))
+
+        // Stale timestamp 500 ms before oldest pose -> MUST return null
+        assertNull("Must reject stale depth older than edge threshold", history.tryInterpolateAt(500_000_000L))
+
+        // After clearing on pause/tracking loss -> MUST return null
+        history.clear()
+        assertNull(history.tryInterpolateAt(3_075_000_000L))
+    }
+
+    @Test
+    fun locationLoggerLifecycleAndMalformedHeadingAreCrashSafe() {
+        val shortRec = com.example.capture.LocationHeadingLogger.extractHeadingRecord(
+            eventTimestampNs = 1L,
+            values = floatArrayOf(),
+        )
+        assertEquals(1.0f, shortRec.qw, 1e-5f)
+
+        val tempRoot = Files.createTempDirectory("scancapture_loc_crash").toFile()
+        try {
+            val segDir = File(tempRoot, "segment_001").apply { mkdirs() }
+            val segDirs = SegmentDirs(
+                segmentIndex = 1,
+                segmentName = "segment_001",
+                segmentDir = FileDirHandle(segDir),
+                imagesDir = FileDirHandle(File(segDir, "images").apply { mkdirs() }),
+                depthDir = FileDirHandle(File(segDir, "depth").apply { mkdirs() }),
+                confidenceDir = FileDirHandle(File(segDir, "confidence").apply { mkdirs() }),
+            )
+            val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val logger = com.example.capture.LocationHeadingLogger(context)
+            logger.startSegment(segDirs)
+            logger.pauseSegment()
+            logger.resumeSegment()
+            logger.stopSegment()
+            logger.stopSegment()
+            logger.destroy()
+            // Calling methods after destroy must remain completely safe
+            logger.startSegment(segDirs)
+            logger.stopSegment()
+            logger.destroy()
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }
-
-

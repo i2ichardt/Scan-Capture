@@ -29,6 +29,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -62,12 +63,15 @@ data class SegmentLocationSummary(
 class LocationHeadingLogger(
     private val context: Context,
 ) {
-    private val locationManager: LocationManager? =
+    private val locationManager: LocationManager? = runCatching {
         context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-    private val sensorManager: SensorManager? =
+    }.getOrNull()
+    private val sensorManager: SensorManager? = runCatching {
         context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val rotationVectorSensor: Sensor? =
+    }.getOrNull()
+    private val rotationVectorSensor: Sensor? = runCatching {
         sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    }.getOrNull()
 
     private val _status = MutableStateFlow(GpsUiStatus())
     val status: StateFlow<GpsUiStatus> = _status.asStateFlow()
@@ -84,6 +88,8 @@ class LocationHeadingLogger(
     @Volatile
     private var isPaused = false
     @Volatile
+    private var isDestroyed = false
+    @Volatile
     private var activeSegmentDirs: SegmentDirs? = null
 
     private var gpsPointsInSegment = 0
@@ -96,24 +102,25 @@ class LocationHeadingLogger(
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            if (!isLogging || isPaused) return
-            val segDirs = activeSegmentDirs ?: return
-            val rec = locationToGpsRecord(location)
-            val line = NerfstudioFormatters.formatGpsCsvRow(rec)
-            val newCount = synchronized(lock) {
-                gpsPointsInSegment++
-                gpsPointsInSegment
-            }
-            val acc = rec.horizontalAccuracyMeters
-            _status.update {
-                it.copy(
-                    availability = GpsAvailabilityState.FIX,
-                    accuracyMeters = acc,
-                    pointCount = newCount,
-                )
-            }
-            if (!diskExecutor.isShutdown) {
-                diskExecutor.execute {
+            try {
+                if (!isLogging || isPaused || isDestroyed) return
+                val segDirs = activeSegmentDirs ?: return
+                val rec = locationToGpsRecord(location)
+                val line = NerfstudioFormatters.formatGpsCsvRow(rec)
+                val newCount = synchronized(lock) {
+                    if (!isLogging) return
+                    gpsPointsInSegment++
+                    gpsPointsInSegment
+                }
+                val acc = rec.horizontalAccuracyMeters
+                _status.update {
+                    it.copy(
+                        availability = GpsAvailabilityState.FIX,
+                        accuracyMeters = acc,
+                        pointCount = newCount,
+                    )
+                }
+                executeDiskWrite {
                     segDirs.segmentDir.appendLine(
                         fileName = "gps.csv",
                         mimeType = "text/csv",
@@ -121,23 +128,31 @@ class LocationHeadingLogger(
                         line = line,
                     )
                 }
+            } catch (_: Throwable) {
+                // Protect the app process from vendor LocationManager quirks
             }
         }
 
         override fun onProviderEnabled(provider: String) {
-            if (provider == LocationManager.GPS_PROVIDER) {
-                refreshPermissionAndProviderStatus()
+            try {
+                if (provider == LocationManager.GPS_PROVIDER) {
+                    refreshPermissionAndProviderStatus()
+                }
+            } catch (_: Throwable) {
             }
         }
 
         override fun onProviderDisabled(provider: String) {
-            if (provider == LocationManager.GPS_PROVIDER) {
-                _status.update {
-                    it.copy(
-                        availability = GpsAvailabilityState.PROVIDER_OFF,
-                        accuracyMeters = null,
-                    )
+            try {
+                if (provider == LocationManager.GPS_PROVIDER) {
+                    _status.update {
+                        it.copy(
+                            availability = GpsAvailabilityState.PROVIDER_OFF,
+                            accuracyMeters = null,
+                        )
+                    }
                 }
+            } catch (_: Throwable) {
             }
         }
 
@@ -147,40 +162,47 @@ class LocationHeadingLogger(
 
     private val sensorListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
-            if (event == null || !isLogging || isPaused) return
-            val segDirs = activeSegmentDirs ?: return
-            val ts = event.timestamp
-            val batchToFlush: String?
-            val newHeadingCount: Int
-            synchronized(lock) {
-                if (lastHeadingTimestampNs > 0L && (ts - lastHeadingTimestampNs) < HEADING_MIN_INTERVAL_NS) {
-                    return
+            try {
+                if (event == null || !isLogging || isPaused || isDestroyed) return
+                val values = event.values ?: return
+                if (values.size < 3) return
+                val segDirs = activeSegmentDirs ?: return
+                val ts = event.timestamp
+                val batchToFlush: String?
+                val newHeadingCount: Int
+                synchronized(lock) {
+                    if (!isLogging) return
+                    if (lastHeadingTimestampNs > 0L && (ts - lastHeadingTimestampNs) < HEADING_MIN_INTERVAL_NS) {
+                        return
+                    }
+                    lastHeadingTimestampNs = ts
+                    val rec = extractHeadingRecord(ts, values)
+                    pendingHeadingLines.add(NerfstudioFormatters.formatHeadingCsvRow(rec))
+                    headingSamplesInSegment++
+                    newHeadingCount = headingSamplesInSegment
+                    batchToFlush = if (pendingHeadingLines.size >= HEADING_FLUSH_BATCH_SIZE) {
+                        val joined = pendingHeadingLines.joinToString(separator = "\n")
+                        pendingHeadingLines.clear()
+                        joined
+                    } else {
+                        null
+                    }
                 }
-                lastHeadingTimestampNs = ts
-                val rec = extractHeadingRecord(ts, event.values)
-                pendingHeadingLines.add(NerfstudioFormatters.formatHeadingCsvRow(rec))
-                headingSamplesInSegment++
-                newHeadingCount = headingSamplesInSegment
-                batchToFlush = if (pendingHeadingLines.size >= HEADING_FLUSH_BATCH_SIZE) {
-                    val joined = pendingHeadingLines.joinToString(separator = "\n")
-                    pendingHeadingLines.clear()
-                    joined
-                } else {
-                    null
+                if (newHeadingCount % HEADING_FLUSH_BATCH_SIZE == 0) {
+                    _status.update { it.copy(headingSampleCount = newHeadingCount) }
                 }
-            }
-            if (newHeadingCount % HEADING_FLUSH_BATCH_SIZE == 0) {
-                _status.update { it.copy(headingSampleCount = newHeadingCount) }
-            }
-            if (batchToFlush != null && !diskExecutor.isShutdown) {
-                diskExecutor.execute {
-                    segDirs.segmentDir.appendLine(
-                        fileName = "heading.csv",
-                        mimeType = "text/csv",
-                        headerIfNew = NerfstudioFormatters.HEADING_CSV_HEADER,
-                        line = batchToFlush,
-                    )
+                if (batchToFlush != null) {
+                    executeDiskWrite {
+                        segDirs.segmentDir.appendLine(
+                            fileName = "heading.csv",
+                            mimeType = "text/csv",
+                            headerIfNew = NerfstudioFormatters.HEADING_CSV_HEADER,
+                            line = batchToFlush,
+                        )
+                    }
                 }
+            } catch (_: Throwable) {
+                // Protect the app process from sensor driver quirks
             }
         }
 
@@ -192,10 +214,14 @@ class LocationHeadingLogger(
     }
 
     fun hasPreciseLocationPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
+        return try {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            ) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun refreshPermissionAndProviderStatus() {
@@ -220,7 +246,7 @@ class LocationHeadingLogger(
         if (!hasPreciseLocationPermission()) return GpsAvailabilityState.NO_PERMISSION
         val lm = locationManager ?: return GpsAvailabilityState.UNAVAILABLE
         return try {
-            val allProviders = lm.allProviders
+            val allProviders = lm.allProviders ?: return GpsAvailabilityState.UNAVAILABLE
             if (!allProviders.contains(LocationManager.GPS_PROVIDER)) {
                 GpsAvailabilityState.UNAVAILABLE
             } else if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
@@ -228,7 +254,7 @@ class LocationHeadingLogger(
             } else {
                 GpsAvailabilityState.SEARCHING
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             GpsAvailabilityState.UNAVAILABLE
         }
     }
@@ -243,10 +269,13 @@ class LocationHeadingLogger(
 
     @SuppressLint("MissingPermission")
     fun startSegment(segDirs: SegmentDirs) {
+        if (isDestroyed) return
         // Flush any leftovers from a previous segment first
         stopSegment()
 
+        val handler: Handler?
         synchronized(lock) {
+            if (isDestroyed) return
             activeSegmentDirs = segDirs
             gpsPointsInSegment = 0
             headingSamplesInSegment = 0
@@ -254,6 +283,7 @@ class LocationHeadingLogger(
             pendingHeadingLines.clear()
             isPaused = false
             isLogging = true
+            handler = ensureHandlerThreadLocked()
         }
 
         val initialState = computeAvailabilityState()
@@ -264,13 +294,10 @@ class LocationHeadingLogger(
             headingSampleCount = 0,
         )
 
-        ensureHandlerThread()
-        val handler = sensorHandler
-
         // Start GPS updates (~1 Hz) if permitted and hardware provider exists
         if (hasPreciseLocationPermission() && locationManager != null && handler != null) {
             try {
-                if (locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+                if (locationManager.allProviders?.contains(LocationManager.GPS_PROVIDER) == true) {
                     locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
                         GPS_MIN_TIME_MS,
@@ -278,13 +305,13 @@ class LocationHeadingLogger(
                         locationListener,
                         handler.looper,
                     )
-                    gpsListenerRegistered = true
+                    synchronized(lock) { gpsListenerRegistered = true }
                 }
             } catch (_: SecurityException) {
-                gpsListenerRegistered = false
+                synchronized(lock) { gpsListenerRegistered = false }
                 _status.update { it.copy(availability = GpsAvailabilityState.NO_PERMISSION) }
-            } catch (_: Exception) {
-                gpsListenerRegistered = false
+            } catch (_: Throwable) {
+                synchronized(lock) { gpsListenerRegistered = false }
                 _status.update { it.copy(availability = GpsAvailabilityState.UNAVAILABLE) }
             }
         }
@@ -298,9 +325,9 @@ class LocationHeadingLogger(
                     HEADING_SAMPLING_PERIOD_US,
                     handler,
                 )
-                sensorListenerRegistered = true
-            } catch (_: Exception) {
-                sensorListenerRegistered = false
+                synchronized(lock) { sensorListenerRegistered = true }
+            } catch (_: Throwable) {
+                synchronized(lock) { sensorListenerRegistered = false }
             }
         }
     }
@@ -323,6 +350,8 @@ class LocationHeadingLogger(
         val segDirs: SegmentDirs?
         val summary: SegmentLocationSummary
         val leftoverHeading: String?
+        val shouldRemoveGps: Boolean
+        val shouldRemoveSensor: Boolean
 
         synchronized(lock) {
             isLogging = false
@@ -336,6 +365,10 @@ class LocationHeadingLogger(
             } else {
                 null
             }
+            shouldRemoveGps = gpsListenerRegistered
+            gpsListenerRegistered = false
+            shouldRemoveSensor = sensorListenerRegistered
+            sensorListenerRegistered = false
             summary = SegmentLocationSummary(
                 gpsPointCount = gpsPointsInSegment,
                 headingSampleCount = headingSamplesInSegment,
@@ -343,24 +376,22 @@ class LocationHeadingLogger(
             )
         }
 
-        if (gpsListenerRegistered) {
+        if (shouldRemoveGps) {
             try {
                 locationManager?.removeUpdates(locationListener)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
-            gpsListenerRegistered = false
         }
 
-        if (sensorListenerRegistered) {
+        if (shouldRemoveSensor) {
             try {
                 sensorManager?.unregisterListener(sensorListener)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
-            sensorListenerRegistered = false
         }
 
-        if (segDirs != null && leftoverHeading != null && !diskExecutor.isShutdown) {
-            diskExecutor.execute {
+        if (segDirs != null && leftoverHeading != null) {
+            executeDiskWrite {
                 segDirs.segmentDir.appendLine(
                     fileName = "heading.csv",
                     mimeType = "text/csv",
@@ -381,6 +412,7 @@ class LocationHeadingLogger(
     }
 
     fun destroy() {
+        isDestroyed = true
         stopSegment()
         diskExecutor.shutdown()
         try {
@@ -388,12 +420,30 @@ class LocationHeadingLogger(
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        try {
-            sensorThread?.quitSafely()
-        } catch (_: Exception) {
+        val threadToStop = synchronized(lock) {
+            val t = sensorThread
+            sensorThread = null
+            sensorHandler = null
+            t
         }
-        sensorThread = null
-        sensorHandler = null
+        try {
+            threadToStop?.quitSafely()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun executeDiskWrite(task: () -> Unit) {
+        if (isDestroyed || diskExecutor.isShutdown) return
+        try {
+            diskExecutor.execute {
+                try {
+                    task()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        } catch (_: Throwable) {
+        }
     }
 
     private fun flushPendingHeadingLines() {
@@ -409,8 +459,8 @@ class LocationHeadingLogger(
                 null
             }
         }
-        if (segDirs != null && batch != null && !diskExecutor.isShutdown) {
-            diskExecutor.execute {
+        if (segDirs != null && batch != null) {
+            executeDiskWrite {
                 segDirs.segmentDir.appendLine(
                     fileName = "heading.csv",
                     mimeType = "text/csv",
@@ -421,13 +471,18 @@ class LocationHeadingLogger(
         }
     }
 
-    private fun ensureHandlerThread() {
-        synchronized(lock) {
-            if (sensorThread == null) {
+    private fun ensureHandlerThreadLocked(): Handler? {
+        return try {
+            if (sensorThread == null || sensorThread?.isAlive != true) {
                 val t = HandlerThread("ScanCapture-LocationSensors").apply { start() }
                 sensorThread = t
                 sensorHandler = Handler(t.looper)
             }
+            sensorHandler
+        } catch (_: Throwable) {
+            sensorThread = null
+            sensorHandler = null
+            null
         }
     }
 

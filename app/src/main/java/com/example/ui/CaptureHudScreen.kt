@@ -94,6 +94,7 @@ fun CaptureHudScreen(
     arController: ArCaptureController,
     hudState: CaptureHudState,
     hasCameraPermission: Boolean,
+    deferArSessionStart: Boolean = false,
     isVerifying: Boolean,
     onRequestCameraPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -121,7 +122,10 @@ fun CaptureHudScreen(
             .background(ObsidianBg),
     ) {
         // 1. Live Full-Screen ARCore Camera + World-Locked 3D Voxel Overlay
-        if (hasCameraPermission && hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED) {
+        if (hasCameraPermission &&
+            hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED &&
+            !deferArSessionStart
+        ) {
             val renderer = remember(arController) {
                 ArCoreGlRenderer(
                     context = context.applicationContext,
@@ -145,32 +149,39 @@ fun CaptureHudScreen(
             }
 
             DisposableEffect(lifecycleOwner, glSurfaceView, hasCameraPermission) {
+                var glResumed = false
+                fun resumeArAndGl() {
+                    arController.onLocationPermissionChanged()
+                    if (activity != null && arController.resumeArSession(activity) && !glResumed) {
+                        try {
+                            glSurfaceView.onResume()
+                            glResumed = true
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                fun pauseGlAndAr() {
+                    if (glResumed) {
+                        try {
+                            glSurfaceView.onPause()
+                        } catch (_: Throwable) {
+                        }
+                        glResumed = false
+                    }
+                    arController.pauseArSession()
+                }
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_RESUME -> {
-                            arController.onLocationPermissionChanged()
-                            if (activity != null && arController.resumeArSession(activity)) {
-                                glSurfaceView.onResume()
-                            }
-                        }
-                        Lifecycle.Event.ON_PAUSE -> {
-                            glSurfaceView.onPause()
-                            arController.pauseArSession()
-                        }
+                        Lifecycle.Event.ON_RESUME -> resumeArAndGl()
+                        Lifecycle.Event.ON_PAUSE -> pauseGlAndAr()
                         else -> Unit
                     }
                 }
+                // addObserver replays ON_RESUME synchronously if lifecycle is already RESUMED.
                 lifecycleOwner.lifecycle.addObserver(observer)
-                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    activity != null &&
-                    arController.resumeArSession(activity)
-                ) {
-                    glSurfaceView.onResume()
-                }
                 onDispose {
                     lifecycleOwner.lifecycle.removeObserver(observer)
-                    glSurfaceView.onPause()
-                    arController.pauseArSession()
+                    pauseGlAndAr()
                 }
             }
 
@@ -180,6 +191,12 @@ fun CaptureHudScreen(
                     .fillMaxSize()
                     .testTag("ar_camera_surface"),
             )
+        } else if (hasCameraPermission &&
+            hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED &&
+            deferArSessionStart
+        ) {
+            // Brief blank canvas while one-time location permission prompt is shown
+            Box(modifier = Modifier.fillMaxSize())
         } else {
             // Permission / ARCore availability gating card
             ArGatingCard(

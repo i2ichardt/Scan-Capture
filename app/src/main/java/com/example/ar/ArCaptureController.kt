@@ -162,10 +162,13 @@ class ArCaptureController(
     @Volatile
     var currentSettings: ScanSettings = ScanSettings()
 
+    private val sessionLock = Any()
     @Volatile
     private var session: Session? = null
     private var lastActivityRef: WeakReference<Activity>? = null
     private var userRequestedInstall = true
+    @Volatile
+    private var isLifecycleResumed = false
     @Volatile
     private var isSessionResumed = false
     @Volatile
@@ -173,9 +176,13 @@ class ArCaptureController(
     @Volatile
     private var sharedCameraDisabledForRun = false
     private val sharedCameraFallbackRequested = AtomicBoolean(false)
+    @Volatile
     private var sharedCameraStartedMs = 0L
+    @Volatile
     private var sharedCameraFrameCount = 0
+    @Volatile
     private var sharedCameraSawTracking = false
+    @Volatile
     private var sharedCameraSawDepth = false
     private var sharedCameraTranslatedMeters = 0f
     private var sharedCameraMovingSinceMs = 0L
@@ -259,23 +266,36 @@ class ArCaptureController(
     private val sharedCameraManager: SharedCameraManager = SharedCameraManager(
         context = context,
         onCameraStreaming = {
-            val activeSession = session
-            if (activeSession != null && isUsingSharedCamera) {
-                try {
-                    activeSession.resume()
-                    isSessionResumed = true
-                    sharedCameraStartedMs = SystemClock.elapsedRealtime()
-                    sharedCameraFrameCount = 0
-                    sharedCameraSawTracking = false
-                    sharedCameraSawDepth = false
-                    sharedCameraTranslatedMeters = 0f
-                    sharedCameraMovingSinceMs = 0L
+            scope.launch(Dispatchers.Main) {
+                val resumedOk = synchronized(sessionLock) {
+                    val activeSession = session
+                    if (!isLifecycleResumed ||
+                        !isUsingSharedCamera ||
+                        activeSession == null ||
+                        !sharedCameraManager.isStreaming
+                    ) {
+                        return@launch
+                    }
+                    try {
+                        activeSession.resume()
+                        isSessionResumed = true
+                        sharedCameraStartedMs = SystemClock.elapsedRealtime()
+                        sharedCameraFrameCount = 0
+                        sharedCameraSawTracking = false
+                        sharedCameraSawDepth = false
+                        sharedCameraTranslatedMeters = 0f
+                        sharedCameraMovingSinceMs = 0L
+                        true
+                    } catch (t: Throwable) {
+                        requestFallbackToStandardArCore("Shared Camera resume failed: ${t.message}")
+                        false
+                    }
+                }
+                if (resumedOk) {
                     if (_hudState.value.recordingState == RecordingState.RECORDING) {
                         sharedCameraManager.settleThenLockExposure()
                     }
                     startSharedCameraWatchdog()
-                } catch (e: Exception) {
-                    requestFallbackToStandardArCore("Shared Camera resume failed: ${e.message}")
                 }
             }
         },
@@ -317,11 +337,11 @@ class ArCaptureController(
                 )
             }
             status
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             _hudState.update {
                 it.copy(
                     arSupportStatus = ArCoreSupportStatus.UNSUPPORTED,
-                    arErrorMessage = e.message,
+                    arErrorMessage = t.message,
                 )
             }
             ArCoreSupportStatus.UNSUPPORTED
@@ -343,71 +363,63 @@ class ArCaptureController(
                 ArCoreApk.InstallStatus.INSTALLED -> Unit
             }
 
+            isLifecycleResumed = true
+
             val wantShared = currentSettings.lockExposureSharedCamera && !sharedCameraDisabledForRun
-            if (session != null && isUsingSharedCamera != wantShared &&
-                _hudState.value.recordingState == RecordingState.IDLE
-            ) {
-                closeCurrentSessionOnly()
-            }
+            synchronized(sessionLock) {
+                if (session != null && isUsingSharedCamera != wantShared &&
+                    _hudState.value.recordingState == RecordingState.IDLE
+                ) {
+                    closeCurrentSessionOnlyLocked(keepLifecycleResumed = true)
+                }
 
-            if (session == null) {
-                if (wantShared) {
-                    try {
-                        val sharedSession = Session(activity, EnumSet.of(Session.Feature.SHARED_CAMERA))
-                        val sharedDepthOk = sharedSession.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
-                        var fallbackForDepth = false
-                        if (!sharedDepthOk) {
-                            // Verify whether standard ARCore supports Raw Depth on this phone
-                            var stdProbe: Session? = null
-                            try {
-                                stdProbe = Session(activity)
-                                if (stdProbe.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                                    fallbackForDepth = true
+                if (session == null) {
+                    if (wantShared) {
+                        try {
+                            val sharedSession = Session(activity, EnumSet.of(Session.Feature.SHARED_CAMERA))
+                            val sharedDepthOk = sharedSession.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                            if (!sharedDepthOk) {
+                                // Never hold two live ARCore Session instances simultaneously.
+                                try { sharedSession.close() } catch (_: Throwable) {}
+                                val stdCandidate = Session(activity)
+                                val stdDepthOk = stdCandidate.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                                if (stdDepthOk) {
+                                    sharedCameraDisabledForRun = true
+                                    configureAndAttachStandardSessionLocked(
+                                        stdSession = stdCandidate,
+                                        fallbackReason = "Shared Camera does not support Raw Depth here",
+                                    )
+                                } else {
+                                    try { stdCandidate.close() } catch (_: Throwable) {}
+                                    val reopenedShared = Session(activity, EnumSet.of(Session.Feature.SHARED_CAMERA))
+                                    configureAndAttachSharedSessionLocked(reopenedShared)
                                 }
-                            } catch (_: Exception) {
-                            } finally {
-                                try { stdProbe?.close() } catch (_: Exception) {}
+                            } else {
+                                configureAndAttachSharedSessionLocked(sharedSession)
                             }
-                        }
-
-                        if (fallbackForDepth) {
-                            try { sharedSession.close() } catch (_: Exception) {}
+                        } catch (t: Throwable) {
                             sharedCameraDisabledForRun = true
-                            createAndConfigureStandardSession(
+                            createAndConfigureStandardSessionLocked(
                                 activity = activity,
-                                fallbackReason = "Shared Camera does not support Raw Depth here",
+                                fallbackReason = t.message ?: "Shared Camera unsupported",
                             )
-                        } else {
-                            configureSession(sharedSession)
-                            session = sharedSession
-                            isUsingSharedCamera = true
-                            sharedCameraFallbackRequested.set(false)
-                            _hudState.update {
-                                it.copy(
-                                    cameraModeLabel = "Shared Camera (AE/AWB Lock)",
-                                    exposureLockState = ExposureLockState.SETTLING,
-                                    cameraFallbackNotice = null,
-                                )
-                            }
                         }
-                    } catch (e: Exception) {
-                        sharedCameraDisabledForRun = true
-                        createAndConfigureStandardSession(
-                            activity = activity,
-                            fallbackReason = e.message ?: "Shared Camera unsupported",
-                        )
+                    } else {
+                        createAndConfigureStandardSessionLocked(activity = activity, fallbackReason = null)
+                    }
+                }
+
+                val activeSession = session ?: return false
+                if (isUsingSharedCamera) {
+                    if (!isSessionResumed || !sharedCameraManager.isStreaming) {
+                        sharedCameraManager.open(activeSession)
                     }
                 } else {
-                    createAndConfigureStandardSession(activity = activity, fallbackReason = null)
+                    if (!isSessionResumed) {
+                        activeSession.resume()
+                        isSessionResumed = true
+                    }
                 }
-            }
-
-            val activeSession = session ?: return false
-            if (isUsingSharedCamera) {
-                sharedCameraManager.open(activeSession)
-            } else {
-                activeSession.resume()
-                isSessionResumed = true
             }
             _hudState.update {
                 it.copy(
@@ -416,19 +428,38 @@ class ArCaptureController(
                 )
             }
             return true
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            isSessionResumed = false
             _hudState.update {
                 it.copy(
                     arSupportStatus = ArCoreSupportStatus.ERROR,
-                    arErrorMessage = e.message ?: "Unable to start ARCore session",
+                    arErrorMessage = t.message ?: "Unable to start ARCore session",
                 )
             }
             return false
         }
     }
 
-    private fun createAndConfigureStandardSession(activity: Activity, fallbackReason: String?) {
+    private fun configureAndAttachSharedSessionLocked(sharedSession: Session) {
+        configureSession(sharedSession)
+        session = sharedSession
+        isUsingSharedCamera = true
+        sharedCameraFallbackRequested.set(false)
+        _hudState.update {
+            it.copy(
+                cameraModeLabel = "Shared Camera (AE/AWB Lock)",
+                exposureLockState = ExposureLockState.SETTLING,
+                cameraFallbackNotice = null,
+            )
+        }
+    }
+
+    private fun createAndConfigureStandardSessionLocked(activity: Activity, fallbackReason: String?) {
         val stdSession = Session(activity)
+        configureAndAttachStandardSessionLocked(stdSession, fallbackReason)
+    }
+
+    private fun configureAndAttachStandardSessionLocked(stdSession: Session, fallbackReason: String?) {
         configureSession(stdSession)
         session = stdSession
         isUsingSharedCamera = false
@@ -460,37 +491,53 @@ class ArCaptureController(
         if (!sharedCameraFallbackRequested.compareAndSet(false, true)) return
         sharedCameraDisabledForRun = true
         scope.launch(Dispatchers.Main) {
-            isSessionResumed = false
-            closeCurrentSessionOnly()
-            val activity = lastActivityRef?.get()
-            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                try {
-                    createAndConfigureStandardSession(activity = activity, fallbackReason = reason)
-                    session?.resume()
-                    isSessionResumed = true
-                } catch (e: Exception) {
-                    _hudState.update {
-                        it.copy(
-                            arSupportStatus = ArCoreSupportStatus.ERROR,
-                            arErrorMessage = e.message ?: "Unable to restart standard ARCore session",
-                        )
+            synchronized(sessionLock) {
+                val shouldResume = isLifecycleResumed
+                closeCurrentSessionOnlyLocked(keepLifecycleResumed = shouldResume)
+                val activity = lastActivityRef?.get()
+                if (shouldResume && activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    try {
+                        createAndConfigureStandardSessionLocked(activity = activity, fallbackReason = reason)
+                        session?.resume()
+                        isSessionResumed = true
+                    } catch (t: Throwable) {
+                        isSessionResumed = false
+                        _hudState.update {
+                            it.copy(
+                                arSupportStatus = ArCoreSupportStatus.ERROR,
+                                arErrorMessage = t.message ?: "Unable to restart standard ARCore session",
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun closeCurrentSessionOnly() {
+    private fun closeCurrentSessionOnly(keepLifecycleResumed: Boolean = false) {
+        synchronized(sessionLock) {
+            closeCurrentSessionOnlyLocked(keepLifecycleResumed = keepLifecycleResumed)
+        }
+    }
+
+    private fun closeCurrentSessionOnlyLocked(keepLifecycleResumed: Boolean) {
+        if (!keepLifecycleResumed) {
+            isLifecycleResumed = false
+        }
         isSessionResumed = false
-        sharedCameraManager.close()
+        // Pause ARCore session before tearing down Camera2 so callbacks cannot race resume()/pause().
         try {
             session?.pause()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
+        sharedCameraManager.close()
         try {
             session?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
+        poseHistory.clear()
+        lastFramePose = null
+        lastFrameTimestampNs = 0L
         session = null
         isUsingSharedCamera = false
     }
@@ -542,13 +589,20 @@ class ArCaptureController(
     }
 
     fun pauseArSession() {
-        isSessionResumed = false
-        if (isUsingSharedCamera) {
-            sharedCameraManager.close()
-        }
-        try {
-            session?.pause()
-        } catch (_: Exception) {
+        synchronized(sessionLock) {
+            isLifecycleResumed = false
+            isSessionResumed = false
+            // Pause ARCore first so Shared Camera callbacks cannot invoke resume() during teardown.
+            try {
+                session?.pause()
+            } catch (_: Throwable) {
+            }
+            if (isUsingSharedCamera) {
+                sharedCameraManager.close()
+            }
+            poseHistory.clear()
+            lastFramePose = null
+            lastFrameTimestampNs = 0L
         }
     }
 
@@ -961,6 +1015,12 @@ class ArCaptureController(
             trackingLostSinceMs = 0L
         }
 
+        if (!isGoodTracking) {
+            poseHistory.clear()
+            lastFramePose = null
+            lastFrameTimestampNs = 0L
+        }
+
         // Process pose, motion speed, live depth map, and automatic photo capture
         if (isGoodTracking) {
             // IMPORTANT: Always use camera.pose (NOT displayOrientedPose) for OpenGL camera-to-world!
@@ -985,7 +1045,6 @@ class ArCaptureController(
                     lastSegmentWallEpochMs = frameWallEpochMs
                 }
             }
-            poseHistory.record(frameTsNs, cameraPose)
             var linearSpeedMps = 0f
             var angularSpeedDegPs = 0f
             val prevPose = lastFramePose
@@ -1066,19 +1125,33 @@ class ArCaptureController(
             var freshDepthHeight = 0
             var freshDepthTsNs = -1L
             var freshDepthPose: PoseData = cameraPose
+            var hasTrustworthyDepthPose = false
 
             if (isDepthSupported) {
                 try {
                     frame.acquireRawDepthImage16Bits().use { depthImg ->
                         val depthTs = depthImg.timestamp
                         if (depthTs != lastRawDepthTimestampNs) {
-                            frame.acquireRawDepthConfidenceImage().use { confImg ->
-                                freshDepthWidth = depthImg.width
-                                freshDepthHeight = depthImg.height
-                                freshDepthTsNs = depthTs
-                                freshDepthMm = ImageProcessing.extractRawDepth16Bit(depthImg)
-                                freshConfidence = ImageProcessing.extractConfidence8Bit(confImg)
-                                freshDepthPose = poseHistory.interpolateAt(depthTs, cameraPose)
+                            val depthAgeNs = frameTsNs - depthTs
+                            if (depthAgeNs in -20_000_000L..300_000_000L) {
+                                val interpPose = poseHistory.tryInterpolateAt(
+                                    targetTimestampNs = depthTs,
+                                    maxBracketGapNs = 200_000_000L,
+                                    maxEdgeDeltaNs = 120_000_000L,
+                                )
+                                frame.acquireRawDepthConfidenceImage().use { confImg ->
+                                    freshDepthWidth = depthImg.width
+                                    freshDepthHeight = depthImg.height
+                                    freshDepthTsNs = depthTs
+                                    freshDepthMm = ImageProcessing.extractRawDepth16Bit(depthImg)
+                                    freshConfidence = ImageProcessing.extractConfidence8Bit(confImg)
+                                    freshDepthPose = interpPose ?: cameraPose
+                                    hasTrustworthyDepthPose = interpPose != null ||
+                                        kotlin.math.abs(depthAgeNs) <= 45_000_000L
+                                    lastRawDepthTimestampNs = depthTs
+                                }
+                            } else {
+                                // Ignore stale raw depth from before a pause/hitch/tracking reset
                                 lastRawDepthTimestampNs = depthTs
                             }
                         }
@@ -1094,7 +1167,7 @@ class ArCaptureController(
             // Evaluate tracking jump (kinematics + depth-vs-map >25cm disagreement) while recording
             var poseJumpBlocked = false
             if (recState == RecordingState.RECORDING) {
-                val depthAgreement = if (freshDepthMm != null && freshConfidence != null) {
+                val depthAgreement = if (freshDepthMm != null && freshConfidence != null && hasTrustworthyDepthPose) {
                     val depthIntr = cpuIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
                     voxelMap.evaluateDepthAgreement(
                         depthMm = freshDepthMm,
@@ -1135,7 +1208,10 @@ class ArCaptureController(
                 isPoseJumpActive = false
             }
 
-            if (poseJumpBlocked) {
+            // Record pose into history only when tracking is not flagged as a jump
+            if (!poseJumpBlocked) {
+                poseHistory.record(frameTsNs, cameraPose)
+            } else {
                 clearPendingCaptureWindow()
             }
 
@@ -1166,6 +1242,7 @@ class ArCaptureController(
                 }
                 val waitedMs = nowMs - photoDueSinceMs
                 val hasUnusedFreshDepth = isDepthSupported &&
+                    hasTrustworthyDepthPose &&
                     freshDepthMm != null &&
                     freshConfidence != null &&
                     freshDepthTsNs > 0L &&
@@ -1374,10 +1451,10 @@ class ArCaptureController(
                 requestFallbackToStandardArCore("Raw Depth did not arrive in Shared Camera mode")
             }
 
-            // Update sparse 10 cm voxel map ONLY when not in a flagged pose jump
+            // Update sparse 10 cm voxel map ONLY when not in a flagged pose jump and depth pose is trustworthy
             if (!poseJumpBlocked) {
                 if (isDepthSupported) {
-                    if (freshDepthMm != null && freshConfidence != null) {
+                    if (freshDepthMm != null && freshConfidence != null && hasTrustworthyDepthPose) {
                         val depthIntr = cpuIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
                         voxelMap.integrateRawDepth(
                             depthMm = freshDepthMm,
@@ -1396,17 +1473,20 @@ class ArCaptureController(
                     }
                 } else {
                     // Fallback to ARCore feature points when Raw Depth is unsupported
-                    frame.acquirePointCloud().use { cloud ->
-                        val ts = cloud.timestamp
-                        if (ts != lastPointCloudTimestampNs || capturedPhotoNumber != null) {
-                            lastPointCloudTimestampNs = ts
-                            voxelMap.integrateFeaturePoints(
-                                pointsBuffer = cloud.points,
-                                cameraPose = cameraPose,
-                                maxDepthMeters = settings.maxDepthMeters,
-                                savedPhotoNumber = capturedPhotoNumber,
-                            )
+                    try {
+                        frame.acquirePointCloud().use { cloud ->
+                            val ts = cloud.timestamp
+                            if (ts != lastPointCloudTimestampNs || capturedPhotoNumber != null) {
+                                lastPointCloudTimestampNs = ts
+                                voxelMap.integrateFeaturePoints(
+                                    pointsBuffer = cloud.points,
+                                    cameraPose = cameraPose,
+                                    maxDepthMeters = settings.maxDepthMeters,
+                                    savedPhotoNumber = capturedPhotoNumber,
+                                )
+                            }
                         }
+                    } catch (_: Exception) {
                     }
                 }
             }
@@ -1433,6 +1513,7 @@ class ArCaptureController(
     }
 
     private fun startNextSegmentInSameScan() {
+        if (synchronized(stateLock) { activeScanDir } == null) return
         val prevLocSummary = locationLogger.stopSegment()
         var startedNewSegDirs: SegmentDirs? = null
         val prevSnapshot = synchronized(stateLock) {
