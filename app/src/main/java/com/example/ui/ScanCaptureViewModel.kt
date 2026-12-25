@@ -117,6 +117,12 @@ class ScanCaptureViewModel(application: Application) : AndroidViewModel(applicat
                     passed = false,
                     summary = "FAIL: No saved scans were found in ${settings.value.saveFolderLabel}.",
                     totalPhotosVerified = 0,
+                    totalDepthVerified = 0,
+                    totalPoseJumps = 0,
+                    longestGapSeconds = 0.0,
+                    totalPoints = 0,
+                    allPlyPathsValid = false,
+                    exposureSummary = "Not logged",
                     segmentReports = emptyList(),
                 )
             } else {
@@ -138,6 +144,12 @@ class ScanCaptureViewModel(application: Application) : AndroidViewModel(applicat
                     passed = false,
                     summary = "FAIL: Could not open scan folder '$scanName'.",
                     totalPhotosVerified = 0,
+                    totalDepthVerified = 0,
+                    totalPoseJumps = 0,
+                    longestGapSeconds = 0.0,
+                    totalPoints = 0,
+                    allPlyPathsValid = false,
+                    exposureSummary = "Not logged",
                     segmentReports = emptyList(),
                 )
             } else {
@@ -226,6 +238,13 @@ class ScanCaptureViewModel(application: Application) : AndroidViewModel(applicat
     fun updateOverlayMaxDistance(maxDistanceMeters: Float) {
         viewModelScope.launch {
             settingsRepo.updateOverlayMaxDistance(maxDistanceMeters)
+        }
+    }
+
+    fun updateLockExposureSharedCamera(enabled: Boolean) {
+        arController.onSharedCameraSettingChanged(enabled)
+        viewModelScope.launch {
+            settingsRepo.updateLockExposureSharedCamera(enabled)
         }
     }
 

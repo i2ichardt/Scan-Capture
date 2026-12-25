@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -85,6 +86,7 @@ fun ScansScreen(
 
     var scanToDelete by remember { mutableStateOf<ScanSummary?>(null) }
     var scanToRename by remember { mutableStateOf<ScanSummary?>(null) }
+    var scanToExportZip by remember { mutableStateOf<ScanSummary?>(null) }
     var renameInput by remember { mutableStateOf("") }
 
     Column(
@@ -223,7 +225,7 @@ fun ScansScreen(
                             scanToRename = scan
                             renameInput = scan.name
                         },
-                        onExportZip = { onExportZip(scan) },
+                        onExportZip = { scanToExportZip = scan },
                         onDelete = { scanToDelete = scan },
                     )
                 }
@@ -292,6 +294,43 @@ fun ScansScreen(
             },
             dismissButton = {
                 TextButton(onClick = { scanToDelete = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    // Exact Location Privacy Warning Dialog before ZIP Export
+    val exporting = scanToExportZip
+    if (exporting != null) {
+        AlertDialog(
+            onDismissRequest = { scanToExportZip = null },
+            modifier = Modifier.testTag("zip_location_warning_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.LocationOn,
+                    contentDescription = null,
+                    tint = CrimsonAlert,
+                )
+            },
+            title = { Text(stringResource(R.string.zip_location_warning_title)) },
+            text = {
+                Text(stringResource(R.string.zip_location_warning_message, exporting.name))
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scanToExportZip = null
+                        onExportZip(exporting)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SurveyCyan, contentColor = ObsidianBg),
+                    modifier = Modifier.testTag("zip_export_confirm_button"),
+                ) {
+                    Text(stringResource(R.string.action_export_anyway))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { scanToExportZip = null }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             },

@@ -502,6 +502,105 @@ class SparseVoxelMap(
     }
 
     /**
+     * Compares a new Raw Depth frame against already-mapped 10 cm voxels along camera rays.
+     * Used by TrackingJumpDetector to detect when ARCore shifts its map so live depth
+     * disagrees with previously scanned surfaces by > 25 cm over most of the overlapping view.
+     */
+    fun evaluateDepthAgreement(
+        depthMm: ShortArray,
+        confidence: ByteArray,
+        depthWidth: Int,
+        depthHeight: Int,
+        depthIntrinsics: CameraIntrinsicsData,
+        cameraPose: PoseData,
+        minConfidence: Int,
+        maxDepthMeters: Float = 5.0f,
+        toleranceMeters: Float = 0.25f,
+        stride: Int = 8,
+    ): DepthAgreementResult {
+        if (depthWidth <= 0 || depthHeight <= 0) {
+            return DepthAgreementResult(0, 0, 0f)
+        }
+        val fx = depthIntrinsics.flX
+        val fy = depthIntrinsics.flY
+        val cx = depthIntrinsics.cx
+        val cy = depthIntrinsics.cy
+        if (fx <= 0f || fy <= 0f) return DepthAgreementResult(0, 0, 0f)
+
+        val maxDepthMm = (maxDepthMeters * 1000f).toInt().coerceAtMost(65_535)
+        val worldPt = FloatArray(3)
+        var overlapping = 0
+        var disagreeing = 0
+        val errors = ArrayList<Float>(128)
+
+        synchronized(lock) {
+            if (voxels.size < 60) return DepthAgreementResult(0, 0, 0f)
+            var v = 0
+            while (v < depthHeight) {
+                val rowOffset = v * depthWidth
+                var u = 0
+                while (u < depthWidth) {
+                    val idx = rowOffset + u
+                    val conf = confidence[idx].toInt() and 0xFF
+                    if (conf >= minConfidence) {
+                        val dMm = depthMm[idx].toInt() and 0xFFFF
+                        if (dMm in 300..maxDepthMm) {
+                            val measuredZ = dMm * 0.001f
+                            val unitCamX = (u - cx) / fx
+                            val unitCamY = -(v - cy) / fy
+
+                            // Check if any already-mapped voxel lies along this viewing ray
+                            var bestHitErr = Float.POSITIVE_INFINITY
+                            val minProbe = 0.30f
+                            val maxProbe = kotlin.math.min(measuredZ + 0.80f, maxDepthMeters)
+                            var probeZ = minProbe
+                            while (probeZ <= maxProbe) {
+                                cameraPose.transformPoint(
+                                    unitCamX * probeZ,
+                                    unitCamY * probeZ,
+                                    -probeZ,
+                                    worldPt,
+                                )
+                                val ix = floor(worldPt[0] * invVoxelSize).toInt()
+                                val iy = floor(worldPt[1] * invVoxelSize).toInt()
+                                val iz = floor(worldPt[2] * invVoxelSize).toInt()
+                                if (voxels.containsKey(packKey(ix, iy, iz))) {
+                                    val err = kotlin.math.abs(measuredZ - probeZ)
+                                    if (err < bestHitErr) bestHitErr = err
+                                    if (err <= toleranceMeters) break
+                                }
+                                probeZ += 0.10f
+                            }
+
+                            if (bestHitErr.isFinite()) {
+                                overlapping++
+                                errors.add(bestHitErr)
+                                if (bestHitErr > toleranceMeters) {
+                                    disagreeing++
+                                }
+                            }
+                        }
+                    }
+                    u += stride
+                }
+                v += stride
+            }
+        }
+
+        val medianErr = if (errors.isEmpty()) {
+            0f
+        } else {
+            errors.sort()
+            errors[errors.size / 2]
+        }
+        return DepthAgreementResult(
+            overlappingRays = overlapping,
+            disagreeingRays = disagreeing,
+            medianAbsErrorMeters = medianErr,
+        )
+    }
+
+    /**
      * Builds an interleaved FloatArray for GPU instanced rendering (10 floats per voxel):
      * [cx, cy, cz, avgDirX, avgDirY, avgDirZ, r, g, b, statusFlag]
      * where statusFlag is 0.0=RED, 1.0=YELLOW, 2.0=GREEN.

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -50,6 +51,7 @@ interface DirHandle {
     fun appendLine(fileName: String, mimeType: String, headerIfNew: String, line: String): Boolean
     fun readText(fileName: String): String?
     fun openInputStream(fileName: String): InputStream?
+    fun openOutputStream(fileName: String, mimeType: String): OutputStream?
     fun renameTo(newName: String): Boolean
     fun deleteRecursively(): Boolean
     fun computeTotalSizeBytes(): Long
@@ -142,6 +144,14 @@ class FileDirHandle(val dir: File) : DirHandle {
         return try {
             val f = File(dir, fileName)
             if (f.exists() && f.isFile) FileInputStream(f) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun openOutputStream(fileName: String, mimeType: String): OutputStream? {
+        return try {
+            FileOutputStream(File(dir, fileName), false)
         } catch (_: Exception) {
             null
         }
@@ -253,6 +263,15 @@ class SafDirHandle(
         return try {
             val f = doc.findFile(fileName) ?: return null
             context.contentResolver.openInputStream(f.uri)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun openOutputStream(fileName: String, mimeType: String): OutputStream? {
+        return try {
+            val target = doc.findFile(fileName) ?: doc.createFile(mimeType, fileName) ?: return null
+            context.contentResolver.openOutputStream(target.uri, "wt")
         } catch (_: Exception) {
             null
         }

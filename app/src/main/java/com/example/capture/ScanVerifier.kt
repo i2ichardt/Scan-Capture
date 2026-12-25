@@ -5,6 +5,10 @@ import com.example.data.PoseData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.sqrt
 
 data class SegmentCheckReport(
     val segmentName: String,
@@ -13,7 +17,15 @@ data class SegmentCheckReport(
     val diskImageCount: Int,
     val depthFileCount: Int,
     val hasPointsPly: Boolean,
+    val plyFilePathPresent: Boolean,
+    val plyPointCount: Int,
+    val poseJumpCount: Int,
+    val longestGapSeconds: Double,
+    val gapsOver25SecCount: Int,
+    val exposureRangeLabel: String,
     val issues: List<String>,
+    val gpsPointCount: Int = 0,
+    val bestGpsAccuracyMeters: Double? = null,
 )
 
 data class ScanVerificationResult(
@@ -21,16 +33,25 @@ data class ScanVerificationResult(
     val passed: Boolean,
     val summary: String,
     val totalPhotosVerified: Int,
+    val totalDepthVerified: Int,
+    val totalPoseJumps: Int,
+    val longestGapSeconds: Double,
+    val totalPoints: Int,
+    val allPlyPathsValid: Boolean,
+    val exposureSummary: String,
     val segmentReports: List<SegmentCheckReport>,
+    val totalGpsPoints: Int = 0,
+    val bestGpsAccuracyMeters: Double? = null,
 )
 
 /**
- * Verifies a saved Nerfstudio scan on disk:
- * - transforms.json parses cleanly with OPENCV model and valid intrinsics
- * - every photo referenced in transforms.json exists on disk and is a valid JPEG
- * - photo count on disk matches transforms.json and frames.csv
- * - every 4x4 transform_matrix is finite, orthonormal, right-handed, with bottom row [0,0,0,1]
- * - points.ply, metadata.json, and any depth/confidence PNG headers are intact
+ * Verifies a saved Nerfstudio scan on disk and reports:
+ * - photos with depth (count & %)
+ * - pose jumps
+ * - longest photo gap (seconds)
+ * - exposure range (EV stops, shutter, ISO)
+ * - number of points in points.ply
+ * - whether ply_file_path is present in transforms.json and exists on disk
  */
 object ScanVerifier {
 
@@ -41,12 +62,42 @@ object ScanVerifier {
 
         val reports = segmentDirs.map { verifySegment(it) }
         val totalPhotos = reports.sumOf { it.transformsFrameCount }
+        val totalDepth = reports.sumOf { it.depthFileCount }
+        val totalJumps = reports.sumOf { it.poseJumpCount }
+        val longestGap = reports.maxOfOrNull { it.longestGapSeconds } ?: 0.0
+        val totalPoints = reports.sumOf { it.plyPointCount }
+        val totalGpsPoints = reports.sumOf { it.gpsPointCount }
+        val bestGpsAcc = reports.mapNotNull { it.bestGpsAccuracyMeters }.minOrNull()
+        val allPlyPathsValid = reports.isNotEmpty() && reports.all { it.plyFilePathPresent && it.hasPointsPly }
+        val exposureSummary = reports.firstOrNull { it.exposureRangeLabel != "Not logged" }?.exposureRangeLabel
+            ?: "Not logged"
+
         val allPassed = reports.isNotEmpty() && reports.all { it.passed } && totalPhotos > 0
+        val depthPct = if (totalPhotos > 0) (totalDepth * 100) / totalPhotos else 0
+        val gpsSummaryPart = if (totalGpsPoints > 0) {
+            if (bestGpsAcc != null) {
+                String.format(Locale.US, "%d GPS pts (best ±%.1fm)", totalGpsPoints, bestGpsAcc)
+            } else {
+                "$totalGpsPoints GPS pts"
+            }
+        } else {
+            "0 GPS pts"
+        }
 
         val summary = when {
             reports.isEmpty() -> "FAIL: No segments were found in ${scanDir.name}."
             totalPhotos == 0 -> "FAIL: Scan ${scanDir.name} has 0 saved photos."
-            allPassed -> "PASS: Verified $totalPhotos photos across ${reports.size} segment(s). All files, counts, and 4x4 camera matrices are valid."
+            allPassed -> String.format(
+                Locale.US,
+                "PASS: %d photos (%d with depth, %d%%), %d pose jumps, longest gap %.1fs, %,d PLY points, %s, ply_file_path OK.",
+                totalPhotos,
+                totalDepth,
+                depthPct,
+                totalJumps,
+                longestGap,
+                totalPoints,
+                gpsSummaryPart,
+            )
             else -> {
                 val issueCount = reports.sumOf { it.issues.size }
                 "FAIL: Found $issueCount issue(s) across ${reports.size} segment(s) in ${scanDir.name}."
@@ -58,7 +109,15 @@ object ScanVerifier {
             passed = allPassed,
             summary = summary,
             totalPhotosVerified = totalPhotos,
+            totalDepthVerified = totalDepth,
+            totalPoseJumps = totalJumps,
+            longestGapSeconds = longestGap,
+            totalPoints = totalPoints,
+            allPlyPathsValid = allPlyPathsValid,
+            exposureSummary = exposureSummary,
             segmentReports = reports,
+            totalGpsPoints = totalGpsPoints,
+            bestGpsAccuracyMeters = bestGpsAcc,
         )
     }
 
@@ -74,11 +133,20 @@ object ScanVerifier {
                 diskImageCount = 0,
                 depthFileCount = 0,
                 hasPointsPly = segDir.fileExists("points.ply"),
+                plyFilePathPresent = false,
+                plyPointCount = 0,
+                poseJumpCount = 0,
+                longestGapSeconds = 0.0,
+                gapsOver25SecCount = 0,
+                exposureRangeLabel = "Not logged",
                 issues = listOf("Missing transforms.json"),
             )
         }
 
         var transformsCount = 0
+        var plyFilePathPresent = false
+        var expectedPlyFileName = "points.ply"
+        var largeMatrixStepJumps = 0
         val imagesDir = segDir.findSubdir("images")
         val diskImages = imagesDir?.listFileNames()
             ?.filter { it.endsWith(".jpg", ignoreCase = true) }
@@ -90,6 +158,14 @@ object ScanVerifier {
             if (cameraModel != "OPENCV") {
                 issues.add("camera_model is '$cameraModel' (expected 'OPENCV')")
             }
+            val plyPathVal = root.optString("ply_file_path", "")
+            if (plyPathVal.isBlank()) {
+                issues.add("Missing 'ply_file_path' in transforms.json")
+            } else {
+                plyFilePathPresent = true
+                expectedPlyFileName = plyPathVal.substringAfterLast('/')
+            }
+
             val w = root.optInt("w", 0)
             val h = root.optInt("h", 0)
             val flX = root.optDouble("fl_x", 0.0)
@@ -113,6 +189,9 @@ object ScanVerifier {
                     )
                 }
 
+                var prevTx = Double.NaN
+                var prevTy = Double.NaN
+                var prevTz = Double.NaN
                 for (i in 0 until transformsCount) {
                     val frameObj = frames.getJSONObject(i)
                     val filePath = frameObj.optString("file_path", "")
@@ -140,10 +219,26 @@ object ScanVerifier {
                         val matErr = PoseData.validateTransformMatrix(mat)
                         if (matErr != null) {
                             issues.add("Frame $i ($fileName): invalid matrix ($matErr)")
+                        } else {
+                            val tx = mat[0][3]
+                            val ty = mat[1][3]
+                            val tz = mat[2][3]
+                            if (prevTx.isFinite()) {
+                                val step = sqrt(
+                                    (tx - prevTx) * (tx - prevTx) +
+                                        (ty - prevTy) * (ty - prevTy) +
+                                        (tz - prevTz) * (tz - prevTz)
+                                )
+                                if (step > 0.85) {
+                                    largeMatrixStepJumps++
+                                }
+                            }
+                            prevTx = tx
+                            prevTy = ty
+                            prevTz = tz
                         }
                     }
 
-                    // Cap verbose per-frame errors so dialog stays readable
                     if (issues.size >= 15) {
                         issues.add("…stopped listing additional frame errors")
                         break
@@ -154,17 +249,79 @@ object ScanVerifier {
             issues.add("transforms.json parse error: ${e.message}")
         }
 
-        // Check frames.csv row count matches transforms.json
+        // Parse frames.csv for row count, pose_jump count, longest photo gap, and exposure range
+        var csvPoseJumps = 0
+        var longestGapSec = 0.0
+        var gapsOver25 = 0
+        var minEvProduct = Double.POSITIVE_INFINITY
+        var maxEvProduct = 0.0
+        var minExpNs = Long.MAX_VALUE
+        var maxExpNs = 0L
+        var minIso = Int.MAX_VALUE
+        var maxIso = 0
+        var exposureSamples = 0
+
         val framesCsv = segDir.readText("frames.csv")
         if (framesCsv == null) {
             issues.add("Missing frames.csv")
         } else {
-            val csvDataRows = framesCsv.lineSequence()
-                .drop(1)
-                .count { it.isNotBlank() }
-            if (csvDataRows != transformsCount) {
-                issues.add("frames.csv has $csvDataRows row(s), expected $transformsCount")
+            val lines = framesCsv.lineSequence().filter { it.isNotBlank() }.toList()
+            val headerCols = lines.firstOrNull()?.split(',') ?: emptyList()
+            val tsIdx = headerCols.indexOf("timestamp_ns").takeIf { it >= 0 } ?: 2
+            val expIdx = headerCols.indexOf("exposure_time_ns")
+            val isoIdx = headerCols.indexOf("iso")
+            val jumpIdx = headerCols.indexOf("pose_jump")
+
+            val dataRows = lines.drop(1)
+            if (dataRows.size != transformsCount) {
+                issues.add("frames.csv has ${dataRows.size} row(s), expected $transformsCount")
             }
+
+            var prevTsNs = -1L
+            for (row in dataRows) {
+                val cols = row.split(',')
+                val ts = cols.getOrNull(tsIdx)?.trim()?.toLongOrNull()
+                if (ts != null) {
+                    if (prevTsNs > 0L && ts > prevTsNs) {
+                        val gapSec = (ts - prevTsNs) / 1_000_000_000.0
+                        if (gapSec > longestGapSec) longestGapSec = gapSec
+                        if (gapSec > 2.5) gapsOver25++
+                    }
+                    prevTsNs = ts
+                }
+                if (jumpIdx >= 0 && cols.getOrNull(jumpIdx)?.trim() == "1") {
+                    csvPoseJumps++
+                }
+                val exp = if (expIdx >= 0) cols.getOrNull(expIdx)?.trim()?.toLongOrNull() else null
+                val iso = if (isoIdx >= 0) cols.getOrNull(isoIdx)?.trim()?.toIntOrNull() else null
+                if (exp != null && exp > 0L && iso != null && iso > 0) {
+                    val product = exp.toDouble() * iso.toDouble()
+                    if (product < minEvProduct) minEvProduct = product
+                    if (product > maxEvProduct) maxEvProduct = product
+                    if (exp < minExpNs) minExpNs = exp
+                    if (exp > maxExpNs) maxExpNs = exp
+                    if (iso < minIso) minIso = iso
+                    if (iso > maxIso) maxIso = iso
+                    exposureSamples++
+                }
+            }
+        }
+
+        val exposureLabel = if (exposureSamples > 0 && minEvProduct > 0.0 && maxEvProduct >= minEvProduct) {
+            val stops = ln(maxEvProduct / minEvProduct) / ln(2.0)
+            val minExpMs = minExpNs / 1_000_000.0
+            val maxExpMs = maxExpNs / 1_000_000.0
+            String.format(
+                Locale.US,
+                "%.2f stops (%.1f–%.1f ms, ISO %d–%d)",
+                stops,
+                minExpMs,
+                maxExpMs,
+                minIso,
+                maxIso,
+            )
+        } else {
+            "Not logged"
         }
 
         // Check metadata.json
@@ -179,18 +336,17 @@ object ScanVerifier {
             }
         }
 
-        // Check points.ply
-        val hasPointsPly = segDir.fileExists("points.ply")
+        // Check points.ply and parse exact vertex count
+        val hasPointsPly = segDir.fileExists(expectedPlyFileName)
+        var plyPointCount = 0
         if (!hasPointsPly) {
-            issues.add("Missing points.ply")
+            issues.add("Missing $expectedPlyFileName")
         } else {
-            val plyHeader = segDir.openInputStream("points.ply")?.use { stream ->
-                val buf = ByteArray(16)
-                val read = stream.read(buf)
-                if (read > 0) String(buf, 0, read, Charsets.US_ASCII) else ""
-            } ?: ""
-            if (!plyHeader.startsWith("ply")) {
-                issues.add("points.ply does not have a valid PLY header")
+            val headerInfo = parsePlyHeader(segDir, expectedPlyFileName)
+            if (!headerInfo.first) {
+                issues.add("$expectedPlyFileName does not have a valid PLY header")
+            } else {
+                plyPointCount = headerInfo.second
             }
         }
 
@@ -217,6 +373,27 @@ object ScanVerifier {
             }
         }
 
+        // Optional GPS log parsing (absent if user declined location permission or pre-GPS scan)
+        var gpsPointCount = 0
+        var bestGpsAcc: Double? = null
+        val gpsCsv = segDir.readText("gps.csv")
+        if (gpsCsv != null) {
+            val lines = gpsCsv.lineSequence().filter { it.isNotBlank() }.toList()
+            val headerCols = lines.firstOrNull()?.split(',') ?: emptyList()
+            val accIdx = headerCols.indexOf("horizontal_accuracy_m").takeIf { it >= 0 } ?: 5
+            val dataRows = lines.drop(1)
+            gpsPointCount = dataRows.size
+            for (row in dataRows) {
+                val cols = row.split(',')
+                val acc = cols.getOrNull(accIdx)?.trim()?.toDoubleOrNull()
+                if (acc != null && acc.isFinite() && acc > 0.0) {
+                    if (bestGpsAcc == null || acc < bestGpsAcc) {
+                        bestGpsAcc = acc
+                    }
+                }
+            }
+        }
+
         return SegmentCheckReport(
             segmentName = segDir.name,
             passed = issues.isEmpty() && transformsCount > 0,
@@ -224,8 +401,39 @@ object ScanVerifier {
             diskImageCount = diskImages.size,
             depthFileCount = depthFiles.size,
             hasPointsPly = hasPointsPly,
+            plyFilePathPresent = plyFilePathPresent,
+            plyPointCount = plyPointCount,
+            poseJumpCount = max(csvPoseJumps, largeMatrixStepJumps),
+            longestGapSeconds = longestGapSec,
+            gapsOver25SecCount = gapsOver25,
+            exposureRangeLabel = exposureLabel,
             issues = issues,
+            gpsPointCount = gpsPointCount,
+            bestGpsAccuracyMeters = bestGpsAcc,
         )
+    }
+
+    private fun parsePlyHeader(dir: DirHandle, fileName: String): Pair<Boolean, Int> {
+        return try {
+            dir.openInputStream(fileName)?.bufferedReader(Charsets.US_ASCII)?.use { reader ->
+                val firstLine = reader.readLine() ?: return false to 0
+                if (firstLine.trim() != "ply") return false to 0
+                var count = 0
+                for (i in 0 until 24) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("element vertex ")) {
+                        count = trimmed.removePrefix("element vertex ").trim().toIntOrNull() ?: 0
+                    }
+                    if (trimmed == "end_header") {
+                        return true to count
+                    }
+                }
+                true to count
+            } ?: (false to 0)
+        } catch (_: Exception) {
+            false to 0
+        }
     }
 
     private fun hasValidJpegHeader(dir: DirHandle, fileName: String): Boolean {

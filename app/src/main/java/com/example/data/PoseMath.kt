@@ -201,5 +201,128 @@ data class PoseData(
             }
             return null
         }
+
+        /**
+         * Interpolates between two camera-to-world poses: linear on translation,
+         * shortest-arc spherical linear interpolation (SLERP) on orientation.
+         */
+        fun interpolate(a: PoseData, b: PoseData, tRaw: Float): PoseData {
+            val t = tRaw.coerceIn(0f, 1f)
+            if (t <= 1e-6f) return a
+            if (t >= 1f - 1e-6f) return b
+
+            val tx = a.tx + (b.tx - a.tx) * t
+            val ty = a.ty + (b.ty - a.ty) * t
+            val tz = a.tz + (b.tz - a.tz) * t
+
+            var bx = b.qx
+            var by = b.qy
+            var bz = b.qz
+            var bw = b.qw
+            var dot = a.qx * bx + a.qy * by + a.qz * bz + a.qw * bw
+            if (dot < 0f) {
+                dot = -dot
+                bx = -bx
+                by = -by
+                bz = -bz
+                bw = -bw
+            }
+
+            val qx: Float
+            val qy: Float
+            val qz: Float
+            val qw: Float
+            if (dot > 0.9995f) {
+                qx = a.qx + (bx - a.qx) * t
+                qy = a.qy + (by - a.qy) * t
+                qz = a.qz + (bz - a.qz) * t
+                qw = a.qw + (bw - a.qw) * t
+            } else {
+                val theta0 = acos(dot.toDouble().coerceIn(-1.0, 1.0))
+                val sinTheta0 = kotlin.math.sin(theta0)
+                val theta = theta0 * t
+                val s0 = (kotlin.math.sin(theta0 - theta) / sinTheta0).toFloat()
+                val s1 = (kotlin.math.sin(theta) / sinTheta0).toFloat()
+                qx = s0 * a.qx + s1 * bx
+                qy = s0 * a.qy + s1 * by
+                qz = s0 * a.qz + s1 * bz
+                qw = s0 * a.qw + s1 * bw
+            }
+
+            val norm = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            val invNorm = if (norm > 1e-7f) 1f / norm else 1f
+            return PoseData(tx, ty, tz, qx * invNorm, qy * invNorm, qz * invNorm, qw * invNorm)
+        }
     }
 }
+
+/**
+ * Short chronological ring buffer of camera poses keyed by ARCore frame timestamp (ns)
+ * so raw depth frames (which arrive 30–134 ms behind RGB frames on the same clock)
+ * get their exact interpolated pose at depth_timestamp_ns.
+ */
+class PoseHistoryBuffer(private val maxEntries: Int = 90) {
+    private val timestamps = LongArray(maxEntries)
+    private val poses = arrayOfNulls<PoseData>(maxEntries)
+    private var count = 0
+    private var head = 0 // index of oldest entry
+
+    @Synchronized
+    fun clear() {
+        count = 0
+        head = 0
+    }
+
+    @Synchronized
+    fun record(timestampNs: Long, pose: PoseData) {
+        if (count > 0) {
+            val lastIdx = (head + count - 1) % maxEntries
+            if (timestampNs <= timestamps[lastIdx]) {
+                // Overwrite same/out-of-order timestamp safely
+                poses[lastIdx] = pose
+                return
+            }
+        }
+        if (count < maxEntries) {
+            val idx = (head + count) % maxEntries
+            timestamps[idx] = timestampNs
+            poses[idx] = pose
+            count++
+        } else {
+            timestamps[head] = timestampNs
+            poses[head] = pose
+            head = (head + 1) % maxEntries
+        }
+    }
+
+    @Synchronized
+    fun interpolateAt(targetTimestampNs: Long, fallbackPose: PoseData): PoseData {
+        if (count == 0) return fallbackPose
+        val firstIdx = head
+        val lastIdx = (head + count - 1) % maxEntries
+        if (targetTimestampNs <= timestamps[firstIdx]) {
+            return poses[firstIdx] ?: fallbackPose
+        }
+        if (targetTimestampNs >= timestamps[lastIdx]) {
+            return poses[lastIdx] ?: fallbackPose
+        }
+
+        // Find bracketing entries [prev, curr]
+        var prevTs = timestamps[firstIdx]
+        var prevPose = poses[firstIdx] ?: fallbackPose
+        for (i in 1 until count) {
+            val idx = (head + i) % maxEntries
+            val currTs = timestamps[idx]
+            val currPose = poses[idx] ?: fallbackPose
+            if (targetTimestampNs <= currTs) {
+                val span = (currTs - prevTs).toDouble()
+                val frac = if (span > 0.0) ((targetTimestampNs - prevTs).toDouble() / span).toFloat() else 0f
+                return PoseData.interpolate(prevPose, currPose, frac)
+            }
+            prevTs = currTs
+            prevPose = currPose
+        }
+        return fallbackPose
+    }
+}
+

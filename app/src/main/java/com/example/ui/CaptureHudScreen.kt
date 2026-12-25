@@ -27,11 +27,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Exposure
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LayersClear
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -43,6 +45,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -68,8 +71,10 @@ import com.example.ar.ArCaptureController
 import com.example.ar.ArCoreGlRenderer
 import com.example.ar.ArCoreSupportStatus
 import com.example.ar.CaptureHudState
+import com.example.ar.ExposureLockState
 import com.example.ar.OverlayMode
 import com.example.ar.RecordingState
+import com.example.capture.GpsAvailabilityState
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.HudScrim
@@ -143,6 +148,7 @@ fun CaptureHudScreen(
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_RESUME -> {
+                            arController.onLocationPermissionChanged()
                             if (activity != null && arController.resumeArSession(activity)) {
                                 glSurfaceView.onResume()
                             }
@@ -221,9 +227,33 @@ fun CaptureHudScreen(
                     LargeWarningBanner(
                         message = warning,
                         isCritical = warning.startsWith("Tracking") ||
+                            warning.startsWith("Position jumped") ||
                             warning.startsWith("Phone") ||
                             warning.startsWith("Low storage"),
                     )
+                }
+
+                val gapReason = hudState.photoGapReason
+                AnimatedVisibility(
+                    visible = gapReason != null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    if (gapReason != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ObsidianBg.copy(alpha = 0.88f),
+                            border = BorderStroke(1.5.dp, AmberGold),
+                            modifier = Modifier.testTag("photo_gap_reason_banner"),
+                        ) {
+                            Text(
+                                text = gapReason,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = AmberGold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
                 }
 
                 AnimatedVisibility(
@@ -240,6 +270,56 @@ fun CaptureHudScreen(
                             text = "Can't recover? Start Segment ${hudState.segmentIndex + 1}",
                             style = MaterialTheme.typography.labelLarge,
                         )
+                    }
+                }
+
+                // Finalizing / 2.5 cm point cloud rebuild progress card
+                AnimatedVisibility(
+                    visible = hudState.recordingState == RecordingState.FINALIZING,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SlateSurface.copy(alpha = 0.95f),
+                        border = BorderStroke(1.dp, SurveyCyan),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .width(340.dp)
+                            .testTag("finalizing_progress_card"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val pct = ((hudState.finalizingProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = hudState.finalizingLabel ?: "Finalizing scan…",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "$pct%",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = SurveyCyan,
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { hudState.finalizingProgress ?: 0f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp),
+                                color = SurveyCyan,
+                                trackColor = SlateBorder,
+                            )
+                        }
                     }
                 }
 
@@ -263,7 +343,7 @@ fun CaptureHudScreen(
                 }
             }
 
-            // Bottom-Left: Top-Down Mini Map + Quick "Pin Here" Button
+            // Bottom-Left: Top-Down Mini Map + Quick "Pin Here" & "Re-meter" Controls
             if (hasCameraPermission && hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED) {
                 Row(
                     modifier = Modifier.align(Alignment.BottomStart),
@@ -274,21 +354,86 @@ fun CaptureHudScreen(
                         snapshot = hudState.mapSnapshot,
                         onExpand = onExpandMap,
                     )
-                    FilledTonalButton(
-                        onClick = { arController.dropPinAtCurrentPosition() },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("hud_drop_pin_button"),
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.Start,
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.AddLocationAlt,
-                            contentDescription = null,
-                            tint = PinAccent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_drop_pin))
+                        // Exposure & White Balance Lock Status Badge
+                        val (aeLabel, aeColor) = when (hudState.exposureLockState) {
+                            ExposureLockState.LOCKED -> stringResource(R.string.exposure_locked_label) to SignalEmerald
+                            ExposureLockState.SETTLING -> stringResource(R.string.exposure_settling_label) to AmberGold
+                            ExposureLockState.OFF_STANDARD_ARCORE -> stringResource(R.string.exposure_standard_label) to TextSecondary
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = HudScrim,
+                            border = BorderStroke(1.dp, aeColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.testTag("exposure_status_badge"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (hudState.exposureLockState == ExposureLockState.LOCKED) {
+                                        Icons.Default.Lock
+                                    } else {
+                                        Icons.Default.Exposure
+                                    },
+                                    contentDescription = null,
+                                    tint = aeColor,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = aeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = aeColor,
+                                )
+                            }
+                        }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilledTonalButton(
+                                onClick = { arController.dropPinAtCurrentPosition() },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("hud_drop_pin_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AddLocationAlt,
+                                    contentDescription = null,
+                                    tint = PinAccent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_drop_pin))
+                            }
+                            FilledTonalButton(
+                                onClick = { arController.remeterExposure() },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = SurveyCyan.copy(alpha = 0.18f),
+                                    contentColor = TextPrimary,
+                                ),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("remeter_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Exposure,
+                                    contentDescription = null,
+                                    tint = SurveyCyan,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_remeter))
+                            }
+                        }
                     }
                 }
             }
@@ -365,13 +510,52 @@ private fun TopTelemetryBar(
                 )
             }
 
-            // Center: Photos, Elapsed Time, Free Storage
+            // Center: Photos, Depth %, Elapsed Time, Free Storage
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 TelemetryMetric(label = "PHOTOS", value = "${hudState.photoCount}")
+                val depthPct = hudState.depthCoveragePercent
+                val depthPctColor = when {
+                    depthPct == null -> TextSecondary
+                    depthPct >= 80 -> SignalEmerald
+                    depthPct >= 50 -> AmberGold
+                    else -> CrimsonAlert
+                }
+                TelemetryMetric(
+                    label = "DEPTH",
+                    value = depthPct?.let { "$it%" } ?: "—",
+                    valueColor = depthPctColor,
+                    modifier = Modifier.testTag("hud_depth_percent"),
+                )
                 TelemetryMetric(label = "TIME", value = formatElapsedTime(hudState.elapsedMs))
+                val gps = hudState.gpsStatus
+                val (gpsValue, gpsColor) = when (gps.availability) {
+                    GpsAvailabilityState.FIX -> {
+                        val acc = gps.accuracyMeters
+                        if (acc != null && acc.isFinite() && acc > 0f) {
+                            val col = when {
+                                acc <= 5.0f -> SignalEmerald
+                                acc <= 12.0f -> AmberGold
+                                else -> CrimsonAlert
+                            }
+                            String.format(Locale.US, "±%.1fm", acc) to col
+                        } else {
+                            "Fix" to SignalEmerald
+                        }
+                    }
+                    GpsAvailabilityState.SEARCHING -> stringResource(R.string.gps_searching) to AmberGold
+                    GpsAvailabilityState.PROVIDER_OFF -> stringResource(R.string.gps_off) to AmberGold
+                    GpsAvailabilityState.NO_PERMISSION -> stringResource(R.string.gps_denied) to TextSecondary
+                    GpsAvailabilityState.UNAVAILABLE -> stringResource(R.string.gps_unavailable) to TextSecondary
+                }
+                TelemetryMetric(
+                    label = stringResource(R.string.gps_label),
+                    value = gpsValue,
+                    valueColor = gpsColor,
+                    modifier = Modifier.testTag("hud_gps_accuracy"),
+                )
                 TelemetryMetric(label = "FREE", value = formatBytes(hudState.freeStorageBytes))
             }
 
@@ -464,13 +648,21 @@ private fun TopTelemetryBar(
 }
 
 @Composable
-private fun TelemetryMetric(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun TelemetryMetric(
+    label: String,
+    value: String,
+    valueColor: Color = TextPrimary,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
         Text(
             text = value,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            color = TextPrimary,
+            color = valueColor,
         )
     }
 }

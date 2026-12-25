@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -59,12 +60,14 @@ import java.util.Locale
 fun SettingsScreen(
     settings: ScanSettings,
     isDepthSupported: Boolean?,
+    cameraModeLabel: String,
     onChooseFolder: () -> Unit,
     onResetFolder: () -> Unit,
     onUpdateGreenThresholds: (minPhotos: Int, minDirs: Int, maxDistMeters: Float) -> Unit,
     onUpdateCaptureThresholds: (moveMeters: Float, turnDeg: Float, minSharpness: Double) -> Unit,
     onUpdateDepthSettings: (minConf: Int, maxDepthMeters: Float) -> Unit,
     onUpdateOverlayMaxDistance: (maxDistanceMeters: Float) -> Unit,
+    onUpdateLockExposureSharedCamera: (enabled: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -178,6 +181,7 @@ fun SettingsScreen(
 
                 SettingsCard(title = stringResource(R.string.settings_camera_resolution), icon = Icons.Default.CameraAlt) {
                     InfoRow("CPU Image Size", settings.cameraCpuResolution)
+                    InfoRow("Camera Mode", cameraModeLabel)
                     InfoRow("Camera Focus", "Fixed (ARCore FocusMode.FIXED)")
                     InfoRow(
                         "Depth Sensor / Mode",
@@ -188,8 +192,36 @@ fun SettingsScreen(
                         }
                     )
                     InfoRow("JPEG Output", "Quality 95, no rotation/crop/filters")
-                    InfoRow("Voxel Grid Size", "10 cm sparse world grid")
+                    InfoRow("Voxel Grid Size", "10 cm live map / 2.5 cm final points.ply")
                     InfoRow("Direction Separation", "At least 10° between views")
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SlateSurfaceHigh, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Lock exposure & white balance",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = "Uses ARCore Shared Camera + Camera2 (2s settle, EDGE_MODE_OFF, fixed tone curve). Falls back to standard ARCore if unsupported.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.lockExposureSharedCamera,
+                            onCheckedChange = onUpdateLockExposureSharedCamera,
+                            modifier = Modifier.testTag("lock_exposure_switch"),
+                        )
+                    }
                 }
             }
 

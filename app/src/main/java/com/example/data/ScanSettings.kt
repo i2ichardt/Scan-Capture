@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -29,6 +30,7 @@ data class ScanSettings(
     val saveFolderUri: String? = null,
     val saveFolderLabel: String = "Documents/ScanCapture",
     val cameraCpuResolution: String = "Detecting…",
+    val lockExposureSharedCamera: Boolean = true,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -46,6 +48,7 @@ class SettingsRepository(private val context: Context) {
         val SAVE_FOLDER_URI = stringPreferencesKey("save_folder_uri")
         val SAVE_FOLDER_LABEL = stringPreferencesKey("save_folder_label")
         val CAMERA_CPU_RES = stringPreferencesKey("camera_cpu_resolution")
+        val LOCK_EXPOSURE_SHARED_CAMERA = booleanPreferencesKey("lock_exposure_shared_camera")
     }
 
     val settingsFlow: Flow<ScanSettings> = context.settingsDataStore.data.map { prefs ->
@@ -62,6 +65,7 @@ class SettingsRepository(private val context: Context) {
             saveFolderUri = prefs[Keys.SAVE_FOLDER_URI],
             saveFolderLabel = prefs[Keys.SAVE_FOLDER_LABEL] ?: "Documents/ScanCapture",
             cameraCpuResolution = prefs[Keys.CAMERA_CPU_RES] ?: "Detecting…",
+            lockExposureSharedCamera = prefs[Keys.LOCK_EXPOSURE_SHARED_CAMERA] ?: true,
         )
     }
 
@@ -112,6 +116,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun updateCameraResolution(resolution: String) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.CAMERA_CPU_RES] = resolution
+        }
+    }
+
+    suspend fun updateLockExposureSharedCamera(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.LOCK_EXPOSURE_SHARED_CAMERA] = enabled
         }
     }
 }

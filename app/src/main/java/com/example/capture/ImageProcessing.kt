@@ -10,14 +10,15 @@ import java.nio.ByteBuffer
 data class FrameQualityMetrics(
     val laplacianVariance: Double,
     val meanLuma: Double,
+    val clippedHighFraction: Double = 0.0,
+    val crushedLowFraction: Double = 0.0,
 )
 
 object ImageProcessing {
 
     /**
-     * Computes Variance of Laplacian (sharpness) and mean luminance (brightness) directly
-     * from the Y plane of a YUV_420_888 camera image without allocating copies.
-     * Samples the central 70% region with stride 4 so high-res frames evaluate in < 2 ms.
+     * Computes Variance of Laplacian (sharpness), mean luminance, and highlight/shadow
+     * clipping fractions directly from the Y plane without allocating copies.
      */
     fun computeSharpnessAndLuma(
         yBuffer: ByteBuffer,
@@ -38,6 +39,8 @@ object ImageProcessing {
         var sumLap = 0.0
         var sumLapSq = 0.0
         var sumLuma = 0.0
+        var clippedHigh = 0L
+        var crushedLow = 0L
 
         val capacity = yBuffer.limit()
         var y = startY
@@ -60,6 +63,8 @@ object ImageProcessing {
                     sumLap += lap
                     sumLapSq += lap * lap
                     sumLuma += center
+                    if (center >= 246) clippedHigh++
+                    if (center <= 14) crushedLow++
                     count++
                 }
                 x += step
@@ -74,6 +79,8 @@ object ImageProcessing {
         return FrameQualityMetrics(
             laplacianVariance = variance.coerceAtLeast(0.0),
             meanLuma = meanLuma,
+            clippedHighFraction = clippedHigh.toDouble() / count,
+            crushedLowFraction = crushedLow.toDouble() / count,
         )
     }
 

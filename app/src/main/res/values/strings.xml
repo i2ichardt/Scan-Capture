@@ -38,6 +38,10 @@
     <string name="overlay_mode_needs_work">Needs work</string>
     <string name="overlay_mode_off">Off</string>
     <string name="action_drop_pin">Pin Here</string>
+    <string name="action_remeter">Re-meter</string>
+    <string name="exposure_locked_label">AE/AWB Locked</string>
+    <string name="exposure_settling_label">Metering…</string>
+    <string name="exposure_standard_label">Standard ARCore</string>
     <string name="action_check_last_scan">Check last scan</string>
     <string name="action_scans">Scans</string>
     <string name="action_settings">Settings</string>
@@ -76,4 +80,12 @@
     <string name="check_scan_title">Scan Verification</string>
     <string name="check_scan_pass">PASS</string>
     <string name="check_scan_fail">FAIL</string>
+    <string name="zip_location_warning_title">ZIP Contains Exact Location</string>
+    <string name="zip_location_warning_message">Exporting %1$s as a ZIP includes your exact GPS coordinates (gps.csv) and compass heading logs (heading.csv). Only share this file with people you trust.</string>
+    <string name="action_export_anyway">Export ZIP</string>
+    <string name="gps_label">GPS</string>
+    <string name="gps_denied">Denied</string>
+    <string name="gps_off">Off</string>
+    <string name="gps_unavailable">N/A</string>
+    <string name="gps_searching">Wait</string>
 </resources>

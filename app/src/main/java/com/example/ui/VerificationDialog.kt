@@ -30,12 +30,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.capture.ScanVerificationResult
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.SignalEmerald
-import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurfaceHigh
+import com.example.ui.theme.SurveyCyan
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import java.util.Locale
 
 @Composable
 fun VerificationResultDialog(
@@ -81,7 +83,7 @@ fun VerificationResultDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 260.dp)
+                    .heightIn(max = 280.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -92,10 +94,16 @@ fun VerificationResultDialog(
                 )
 
                 for (seg in result.segmentReports) {
+                    val depthPct = if (seg.transformsFrameCount > 0) {
+                        (seg.depthFileCount * 100) / seg.transformsFrameCount
+                    } else 0
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = SlateSurfaceHigh,
-                        border = BorderStroke(1.dp, if (seg.passed) SignalEmerald.copy(alpha = 0.5f) else CrimsonAlert.copy(alpha = 0.6f)),
+                        border = BorderStroke(
+                            1.dp,
+                            if (seg.passed) SignalEmerald.copy(alpha = 0.5f) else CrimsonAlert.copy(alpha = 0.6f),
+                        ),
                     ) {
                         Column(
                             modifier = Modifier
@@ -118,10 +126,56 @@ fun VerificationResultDialog(
                                     color = if (seg.passed) SignalEmerald else CrimsonAlert,
                                 )
                             }
-                            Text(
-                                text = "Photos: ${seg.diskImageCount} on disk / ${seg.transformsFrameCount} in transforms.json • Depth PNGs: ${seg.depthFileCount} • PLY: ${if (seg.hasPointsPly) "OK" else "Missing"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary,
+                            VerifyStatLine(
+                                "Photos with depth",
+                                "${seg.depthFileCount} / ${seg.transformsFrameCount} ($depthPct%)",
+                            )
+                            VerifyStatLine(
+                                "Pose jumps",
+                                "${seg.poseJumpCount}",
+                                valueColor = if (seg.poseJumpCount == 0) SignalEmerald else AmberGold,
+                            )
+                            VerifyStatLine(
+                                "Longest photo gap",
+                                String.format(
+                                    Locale.US,
+                                    "%.1f s (%d gaps > 2.5 s)",
+                                    seg.longestGapSeconds,
+                                    seg.gapsOver25SecCount,
+                                ),
+                                valueColor = if (seg.longestGapSeconds <= 2.5) SignalEmerald else AmberGold,
+                            )
+                            VerifyStatLine(
+                                "Exposure range",
+                                seg.exposureRangeLabel,
+                            )
+                            VerifyStatLine(
+                                "Point cloud",
+                                String.format(Locale.US, "%,d points", seg.plyPointCount),
+                            )
+                            VerifyStatLine(
+                                "ply_file_path",
+                                if (seg.plyFilePathPresent && seg.hasPointsPly) "Present & file exists" else "Missing",
+                                valueColor = if (seg.plyFilePathPresent && seg.hasPointsPly) SignalEmerald else CrimsonAlert,
+                            )
+                            VerifyStatLine(
+                                "GPS points",
+                                "${seg.gpsPointCount}",
+                                valueColor = if (seg.gpsPointCount > 0) SurveyCyan else TextSecondary,
+                            )
+                            val bestAccStr = seg.bestGpsAccuracyMeters?.let {
+                                String.format(Locale.US, "±%.1f m", it)
+                            } ?: "None"
+                            val bestAccColor = when {
+                                seg.bestGpsAccuracyMeters == null -> TextSecondary
+                                seg.bestGpsAccuracyMeters <= 5.0 -> SignalEmerald
+                                seg.bestGpsAccuracyMeters <= 12.0 -> AmberGold
+                                else -> CrimsonAlert
+                            }
+                            VerifyStatLine(
+                                "Best GPS accuracy",
+                                bestAccStr,
+                                valueColor = bestAccColor,
                             )
                             if (seg.issues.isNotEmpty()) {
                                 Spacer(Modifier.height(2.dp))
@@ -147,4 +201,19 @@ fun VerificationResultDialog(
             }
         },
     )
+}
+
+@Composable
+private fun VerifyStatLine(
+    label: String,
+    value: String,
+    valueColor: androidx.compose.ui.graphics.Color = SurveyCyan,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+        Text(text = value, style = MaterialTheme.typography.labelSmall, color = valueColor)
+    }
 }

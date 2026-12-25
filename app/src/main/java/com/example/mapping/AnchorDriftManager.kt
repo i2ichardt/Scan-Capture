@@ -117,6 +117,7 @@ class AnchorDriftManager(
     companion object {
         /**
          * Pure JVM helper for computing anchor-corrected camera poses (also used in unit tests).
+         * Never invents corrections if the anchor did not actually move.
          */
         fun applyAnchorCorrections(
             frames: List<CapturedFrameRecord>,
@@ -129,12 +130,49 @@ class AnchorDriftManager(
                 if (finalAnchor != null && rel != null) {
                     val corrected = finalAnchor.compose(rel)
                     if (corrected.isFinite()) {
-                        rec.copy(finalPose = corrected)
+                        val movedMeters = PoseData.distanceMeters(corrected, rec.originalPose)
+                        val turnedDeg = PoseData.rotationAngleDegrees(corrected, rec.originalPose)
+                        if (movedMeters > 1e-4f || turnedDeg > 1e-3f) {
+                            rec.copy(finalPose = corrected)
+                        } else {
+                            // Anchor did not move: preserve exact original pose verbatim
+                            rec.copy(finalPose = rec.originalPose)
+                        }
                     } else {
                         rec
                     }
                 } else {
                     rec
+                }
+            }
+        }
+
+        /**
+         * Applies the exact same anchor drift correction used for each matching photo to its
+         * interpolated depth pose. Leaves originalDepthPose untouched and never invents a shift
+         * if the matching photo's anchor did not move.
+         */
+        fun applyCorrectionToDepthRecords(
+            depthRecords: List<com.example.export.DepthFrameRecord>,
+            correctedFrames: List<CapturedFrameRecord>,
+        ): List<com.example.export.DepthFrameRecord> {
+            if (depthRecords.isEmpty()) return emptyList()
+            val frameByNumber = HashMap<Int, CapturedFrameRecord>(correctedFrames.size)
+            for (f in correctedFrames) {
+                frameByNumber[f.frameNumber] = f
+            }
+            return depthRecords.map { depthRec ->
+                val matchingFrame = frameByNumber[depthRec.frameNumber]
+                if (matchingFrame != null && matchingFrame.finalPose != matchingFrame.originalPose) {
+                    val anchorDelta = matchingFrame.finalPose.compose(matchingFrame.originalPose.inverse())
+                    val correctedDepth = anchorDelta.compose(depthRec.originalDepthPose)
+                    if (correctedDepth.isFinite()) {
+                        depthRec.copy(finalDepthPose = correctedDepth)
+                    } else {
+                        depthRec.copy(finalDepthPose = depthRec.originalDepthPose)
+                    }
+                } else {
+                    depthRec.copy(finalDepthPose = depthRec.originalDepthPose)
                 }
             }
         }

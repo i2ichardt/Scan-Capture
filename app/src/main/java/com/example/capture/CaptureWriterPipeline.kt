@@ -6,10 +6,13 @@ import com.example.data.ScanSettings
 import com.example.data.SegmentDirs
 import com.example.export.CameraIntrinsicsData
 import com.example.export.CapturedFrameRecord
+import com.example.export.ClockPair
 import com.example.export.DepthFrameRecord
 import com.example.export.GrayscalePngEncoder
 import com.example.export.NerfstudioFormatters
 import com.example.export.PlyVertex
+import com.example.export.PointCloudRebuilder
+import com.example.export.RemeterEventRecord
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +44,14 @@ sealed interface WriterCommand {
         val settings: ScanSettings,
         val createdIsoUtc: String,
         val totalDepthSavedSoFar: Int,
+        val cameraMode: String = "STANDARD_ARCORE",
+        val exposureLocked: Boolean = false,
+        val remeterEvents: List<RemeterEventRecord> = emptyList(),
+        val gpsPointCount: Int = 0,
+        val headingSampleCount: Int = 0,
+        val gpsPermissionGranted: Boolean = false,
+        val segmentStartClocks: ClockPair? = null,
+        val segmentEndClocks: ClockPair? = null,
     ) : WriterCommand
 
     data class FinalizeSegment(
@@ -55,6 +66,15 @@ sealed interface WriterCommand {
         val imageWidth: Int,
         val imageHeight: Int,
         val completion: CompletableDeferred<Boolean>,
+        val onProgress: ((progress: Float, label: String) -> Unit)? = null,
+        val cameraMode: String = "STANDARD_ARCORE",
+        val exposureLocked: Boolean = false,
+        val remeterEvents: List<RemeterEventRecord> = emptyList(),
+        val gpsPointCount: Int = 0,
+        val headingSampleCount: Int = 0,
+        val gpsPermissionGranted: Boolean = false,
+        val segmentStartClocks: ClockPair? = null,
+        val segmentEndClocks: ClockPair? = null,
     ) : WriterCommand
 }
 
@@ -219,6 +239,14 @@ class CaptureWriterPipeline(
                     photoCount = count,
                     depthCount = cmd.totalDepthSavedSoFar,
                     anchorCorrected = false,
+                    cameraMode = cmd.cameraMode,
+                    exposureLocked = cmd.exposureLocked,
+                    remeterEvents = cmd.remeterEvents,
+                    gpsPointCount = cmd.gpsPointCount,
+                    headingSampleCount = cmd.headingSampleCount,
+                    gpsPermissionGranted = cmd.gpsPermissionGranted,
+                    segmentStartClocks = cmd.segmentStartClocks,
+                    segmentEndClocks = cmd.segmentEndClocks,
                 )
                 cmd.segmentDirs.segmentDir.writeText(
                     fileName = "metadata.json",
@@ -238,6 +266,7 @@ class CaptureWriterPipeline(
     private fun processFinalizeSegment(cmd: WriterCommand.FinalizeSegment) {
         val success = try {
             val segDir = cmd.segmentDirs.segmentDir
+            cmd.onProgress?.invoke(0.02f, "Writing anchor-corrected poses…")
             // 1. Final anchor-corrected transforms.json
             val transformsJson = NerfstudioFormatters.buildTransformsJson(
                 frames = cmd.finalFrames,
@@ -255,11 +284,20 @@ class CaptureWriterPipeline(
                 segDir.writeText("depth_info.csv", "text/csv", depthCsv)
             }
 
-            // 4. Colored point cloud points.ply in exact ARCore world coordinates
-            val plyText = NerfstudioFormatters.buildPointsPly(cmd.plyVertices)
-            segDir.writeText("points.ply", "application/octet-stream", plyText)
+            // 4. Rebuild dense 2.5 cm colored point cloud from saved depth PNGs + JPEGs using corrected poses
+            val rebuildResult = PointCloudRebuilder.rebuildAndWritePly(
+                segmentDirs = cmd.segmentDirs,
+                depthRecords = cmd.depthRecords,
+                minConfidence = cmd.settings.minDepthConfidence,
+                fallbackVertices = cmd.plyVertices,
+                onProgress = { p, label ->
+                    // Map rebuild progress into 0.05..0.98
+                    cmd.onProgress?.invoke(0.05f + p * 0.93f, label)
+                },
+            )
 
             // 5. Final metadata.json
+            cmd.onProgress?.invoke(0.99f, "Writing metadata.json…")
             val metadataJson = NerfstudioFormatters.buildMetadataJson(
                 phoneModel = "${Build.MANUFACTURER} ${Build.MODEL}",
                 androidVersion = Build.VERSION.RELEASE ?: "Unknown",
@@ -275,8 +313,19 @@ class CaptureWriterPipeline(
                 photoCount = cmd.finalFrames.size,
                 depthCount = cmd.depthRecords.size,
                 anchorCorrected = true,
+                cameraMode = cmd.cameraMode,
+                exposureLocked = cmd.exposureLocked,
+                pointCloudCount = rebuildResult.pointCount,
+                pointCloudVoxelMeters = rebuildResult.voxelSizeMeters,
+                remeterEvents = cmd.remeterEvents,
+                gpsPointCount = cmd.gpsPointCount,
+                headingSampleCount = cmd.headingSampleCount,
+                gpsPermissionGranted = cmd.gpsPermissionGranted,
+                segmentStartClocks = cmd.segmentStartClocks,
+                segmentEndClocks = cmd.segmentEndClocks,
             )
             segDir.writeText("metadata.json", "application/json", metadataJson)
+            cmd.onProgress?.invoke(1.0f, "Saved ${rebuildResult.pointCount} points")
             true
         } catch (e: Exception) {
             onWriteError(e.message ?: "Failed finalizing segment")

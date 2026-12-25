@@ -2,24 +2,34 @@ package com.example.ar
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import com.example.capture.CaptureWriterPipeline
+import com.example.capture.GpsUiStatus
 import com.example.capture.ImageProcessing
+import com.example.capture.LocationHeadingLogger
 import com.example.capture.SystemHealthMonitor
 import com.example.capture.WriterCommand
 import com.example.data.DirHandle
 import com.example.data.PoseData
+import com.example.data.PoseHistoryBuffer
 import com.example.data.ScanSettings
 import com.example.data.ScanStorageManager
 import com.example.data.SegmentDirs
 import com.example.export.CameraIntrinsicsData
 import com.example.export.CapturedFrameRecord
+import com.example.export.ClockPair
 import com.example.export.DepthFrameRecord
 import com.example.export.NerfstudioFormatters
+import com.example.export.RemeterEventRecord
 import com.example.mapping.AnchorDriftManager
 import com.example.mapping.MapPin
 import com.example.mapping.SparseVoxelMap
 import com.example.mapping.TopDownMapSnapshot
+import com.example.mapping.TrackingJumpDetector
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
@@ -33,11 +43,14 @@ import com.google.ar.core.exceptions.NotYetAvailableException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.util.EnumSet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -87,8 +100,16 @@ data class CaptureHudState(
     val freeStorageBytes: Long = 0L,
     val overlayMode: OverlayMode = OverlayMode.VISIBLE_ONLY,
     val activeWarnings: List<String> = emptyList(),
+    val photoGapReason: String? = null,
+    val exposureLockState: ExposureLockState = ExposureLockState.OFF_STANDARD_ARCORE,
+    val cameraModeLabel: String = "Shared Camera",
+    val cameraFallbackNotice: String? = null,
+    val remeterCount: Int = 0,
     val showNewSegmentPrompt: Boolean = false,
     val statusToast: String? = null,
+    val finalizingProgress: Float? = null,
+    val finalizingLabel: String? = null,
+    val gpsStatus: GpsUiStatus = GpsUiStatus(),
     val mapSnapshot: TopDownMapSnapshot = TopDownMapSnapshot(
         cells = emptyList(),
         pathPoints = emptyList(),
@@ -101,7 +122,14 @@ data class CaptureHudState(
         yellowCount = 0,
         greenCount = 0,
     ),
-)
+) {
+    val depthCoveragePercent: Int?
+        get() = if (photoCount > 0) {
+            ((depthCount * 100.0) / photoCount).toInt().coerceIn(0, 100)
+        } else {
+            null
+        }
+}
 
 /**
  * Core ARCore session manager and live capture engine.
@@ -121,9 +149,14 @@ class ArCaptureController(
 ) {
     val voxelMap = SparseVoxelMap(voxelSizeMeters = 0.10f)
     private val anchorManager = AnchorDriftManager()
+    private val jumpDetector = TrackingJumpDetector()
+    private val poseHistory = PoseHistoryBuffer(maxEntries = 90)
     private val healthMonitor = SystemHealthMonitor(context, storageManager)
+    private val locationLogger = LocationHeadingLogger(context)
 
-    private val _hudState = MutableStateFlow(CaptureHudState())
+    private val _hudState = MutableStateFlow(
+        CaptureHudState(gpsStatus = locationLogger.status.value)
+    )
     val hudState: StateFlow<CaptureHudState> = _hudState.asStateFlow()
 
     @Volatile
@@ -131,8 +164,21 @@ class ArCaptureController(
 
     @Volatile
     private var session: Session? = null
+    private var lastActivityRef: WeakReference<Activity>? = null
     private var userRequestedInstall = true
+    @Volatile
     private var isSessionResumed = false
+    @Volatile
+    private var isUsingSharedCamera = false
+    @Volatile
+    private var sharedCameraDisabledForRun = false
+    private val sharedCameraFallbackRequested = AtomicBoolean(false)
+    private var sharedCameraStartedMs = 0L
+    private var sharedCameraFrameCount = 0
+    private var sharedCameraSawTracking = false
+    private var sharedCameraSawDepth = false
+    private var sharedCameraTranslatedMeters = 0f
+    private var sharedCameraMovingSinceMs = 0L
     private var isDepthSupported = false
     private var selectedCpuWidth = 0
     private var selectedCpuHeight = 0
@@ -145,6 +191,11 @@ class ArCaptureController(
     private var activeSegmentCreatedUtc = ""
     private val segmentFrames = mutableListOf<CapturedFrameRecord>()
     private val segmentDepthRecords = mutableListOf<DepthFrameRecord>()
+    private val segmentRemeterEvents = mutableListOf<RemeterEventRecord>()
+    private var segmentStartClocks: ClockPair? = null
+    private var lastSegmentArcoreTsNs = -1L
+    private var lastSegmentElapsedRealtimeNs = -1L
+    private var lastSegmentWallEpochMs = 0L
     private var lastIntrinsics = CameraIntrinsicsData(1920, 1080, 1400f, 1400f, 960f, 540f)
     private var totalPhotosAcrossScan = 0
     private var totalDepthAcrossScan = 0
@@ -162,6 +213,25 @@ class ArCaptureController(
     // Tracking loss & segment split state
     private var trackingLostSinceMs = 0L
     private var needsSegmentSplitOnNextGoodTracking = false
+    private var isPoseJumpActive = false
+    private var jumpJustRecoveredFlagForNextFrame = false
+
+    // 0.5 s depth-wait window state (never reuses an already-saved depth timestamp)
+    private var photoDueSinceMs = 0L
+    private var lastCandidateSampleMs = 0L
+    private var lastSavedDepthTimestampNs = -1L
+    private val pendingSharpFrames = ArrayDeque<PendingSharpFrame>()
+
+    // 2 s photo-gap diagnostics (blurry, tracking, depth, storage queue)
+    private var lastSavedPhotoWallMs = 0L
+    private var lastMovingWallMs = 0L
+    private var lastBlurRejectWallMs = 0L
+    private var lastQueueFullWallMs = 0L
+    private var lastDepthWaitWallMs = 0L
+
+    // Exposure / luminance monitoring
+    private var lastOverexposedTimeMs = 0L
+    private var lastExposureProbeMs = 0L
 
     // Pixel 8 Pro motion parallax hint ("Move sideways, not just turning in place")
     private var lastVoxelGrowthMs = SystemClock.elapsedRealtime()
@@ -186,6 +256,37 @@ class ArCaptureController(
 
     private val isFinalizing = AtomicBoolean(false)
 
+    private val sharedCameraManager: SharedCameraManager = SharedCameraManager(
+        context = context,
+        onCameraStreaming = {
+            val activeSession = session
+            if (activeSession != null && isUsingSharedCamera) {
+                try {
+                    activeSession.resume()
+                    isSessionResumed = true
+                    sharedCameraStartedMs = SystemClock.elapsedRealtime()
+                    sharedCameraFrameCount = 0
+                    sharedCameraSawTracking = false
+                    sharedCameraSawDepth = false
+                    sharedCameraTranslatedMeters = 0f
+                    sharedCameraMovingSinceMs = 0L
+                    if (_hudState.value.recordingState == RecordingState.RECORDING) {
+                        sharedCameraManager.settleThenLockExposure()
+                    }
+                    startSharedCameraWatchdog()
+                } catch (e: Exception) {
+                    requestFallbackToStandardArCore("Shared Camera resume failed: ${e.message}")
+                }
+            }
+        },
+        onLockStateChanged = { state ->
+            _hudState.update { it.copy(exposureLockState = state) }
+        },
+        onFallbackRequired = { reason ->
+            requestFallbackToStandardArCore(reason)
+        },
+    )
+
     private val writerPipeline = CaptureWriterPipeline(
         onPhotoWritten = { /* Disk write succeeded */ },
         onWriteError = { err ->
@@ -193,7 +294,11 @@ class ArCaptureController(
         },
     )
 
-    fun getSession(): Session? = session
+    fun getSession(): Session? {
+        if (!isSessionResumed) return null
+        if (isUsingSharedCamera && !sharedCameraManager.isStreaming) return null
+        return session
+    }
 
     fun getCurrentPins(): List<MapPin> = synchronized(stateLock) { pins.toList() }
 
@@ -224,6 +329,7 @@ class ArCaptureController(
     }
 
     fun resumeArSession(activity: Activity): Boolean {
+        lastActivityRef = WeakReference(activity)
         val availability = checkAvailability()
         if (availability == ArCoreSupportStatus.UNSUPPORTED) return false
 
@@ -237,14 +343,72 @@ class ArCaptureController(
                 ArCoreApk.InstallStatus.INSTALLED -> Unit
             }
 
-            if (session == null) {
-                val newSession = Session(activity)
-                configureSession(newSession)
-                session = newSession
+            val wantShared = currentSettings.lockExposureSharedCamera && !sharedCameraDisabledForRun
+            if (session != null && isUsingSharedCamera != wantShared &&
+                _hudState.value.recordingState == RecordingState.IDLE
+            ) {
+                closeCurrentSessionOnly()
             }
 
-            session?.resume()
-            isSessionResumed = true
+            if (session == null) {
+                if (wantShared) {
+                    try {
+                        val sharedSession = Session(activity, EnumSet.of(Session.Feature.SHARED_CAMERA))
+                        val sharedDepthOk = sharedSession.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                        var fallbackForDepth = false
+                        if (!sharedDepthOk) {
+                            // Verify whether standard ARCore supports Raw Depth on this phone
+                            var stdProbe: Session? = null
+                            try {
+                                stdProbe = Session(activity)
+                                if (stdProbe.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                                    fallbackForDepth = true
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                try { stdProbe?.close() } catch (_: Exception) {}
+                            }
+                        }
+
+                        if (fallbackForDepth) {
+                            try { sharedSession.close() } catch (_: Exception) {}
+                            sharedCameraDisabledForRun = true
+                            createAndConfigureStandardSession(
+                                activity = activity,
+                                fallbackReason = "Shared Camera does not support Raw Depth here",
+                            )
+                        } else {
+                            configureSession(sharedSession)
+                            session = sharedSession
+                            isUsingSharedCamera = true
+                            sharedCameraFallbackRequested.set(false)
+                            _hudState.update {
+                                it.copy(
+                                    cameraModeLabel = "Shared Camera (AE/AWB Lock)",
+                                    exposureLockState = ExposureLockState.SETTLING,
+                                    cameraFallbackNotice = null,
+                                )
+                            }
+                        }
+                    } catch (e: Exception) {
+                        sharedCameraDisabledForRun = true
+                        createAndConfigureStandardSession(
+                            activity = activity,
+                            fallbackReason = e.message ?: "Shared Camera unsupported",
+                        )
+                    }
+                } else {
+                    createAndConfigureStandardSession(activity = activity, fallbackReason = null)
+                }
+            }
+
+            val activeSession = session ?: return false
+            if (isUsingSharedCamera) {
+                sharedCameraManager.open(activeSession)
+            } else {
+                activeSession.resume()
+                isSessionResumed = true
+            }
             _hudState.update {
                 it.copy(
                     arSupportStatus = ArCoreSupportStatus.SUPPORTED,
@@ -261,6 +425,74 @@ class ArCaptureController(
             }
             return false
         }
+    }
+
+    private fun createAndConfigureStandardSession(activity: Activity, fallbackReason: String?) {
+        val stdSession = Session(activity)
+        configureSession(stdSession)
+        session = stdSession
+        isUsingSharedCamera = false
+        val notice = if (fallbackReason != null) {
+            "Standard ARCore mode ($fallbackReason) — logging shutter & ISO per photo"
+        } else {
+            null
+        }
+        _hudState.update {
+            it.copy(
+                cameraModeLabel = "Standard ARCore (logging AE/ISO)",
+                exposureLockState = ExposureLockState.OFF_STANDARD_ARCORE,
+                cameraFallbackNotice = notice,
+                statusToast = notice ?: it.statusToast,
+            )
+        }
+    }
+
+    private fun startSharedCameraWatchdog() {
+        scope.launch(Dispatchers.Default) {
+            delay(SHARED_CAMERA_START_WATCHDOG_MS)
+            if (isUsingSharedCamera && isSessionResumed && sharedCameraFrameCount == 0) {
+                requestFallbackToStandardArCore("no camera frames received in Shared Camera mode")
+            }
+        }
+    }
+
+    private fun requestFallbackToStandardArCore(reason: String) {
+        if (!sharedCameraFallbackRequested.compareAndSet(false, true)) return
+        sharedCameraDisabledForRun = true
+        scope.launch(Dispatchers.Main) {
+            isSessionResumed = false
+            closeCurrentSessionOnly()
+            val activity = lastActivityRef?.get()
+            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                try {
+                    createAndConfigureStandardSession(activity = activity, fallbackReason = reason)
+                    session?.resume()
+                    isSessionResumed = true
+                } catch (e: Exception) {
+                    _hudState.update {
+                        it.copy(
+                            arSupportStatus = ArCoreSupportStatus.ERROR,
+                            arErrorMessage = e.message ?: "Unable to restart standard ARCore session",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun closeCurrentSessionOnly() {
+        isSessionResumed = false
+        sharedCameraManager.close()
+        try {
+            session?.pause()
+        } catch (_: Exception) {
+        }
+        try {
+            session?.close()
+        } catch (_: Exception) {
+        }
+        session = null
+        isUsingSharedCamera = false
     }
 
     private fun configureSession(arSession: Session) {
@@ -311,6 +543,9 @@ class ArCaptureController(
 
     fun pauseArSession() {
         isSessionResumed = false
+        if (isUsingSharedCamera) {
+            sharedCameraManager.close()
+        }
         try {
             session?.pause()
         } catch (_: Exception) {
@@ -318,14 +553,54 @@ class ArCaptureController(
     }
 
     fun destroy() {
-        pauseArSession()
+        closeCurrentSessionOnly()
+        locationLogger.destroy()
         anchorManager.detachAll()
-        try {
-            session?.close()
-        } catch (_: Exception) {
-        }
-        session = null
         writerPipeline.close()
+    }
+
+    fun onLocationPermissionChanged() {
+        locationLogger.refreshPermissionAndProviderStatus()
+        _hudState.update { it.copy(gpsStatus = locationLogger.status.value) }
+    }
+
+    /**
+     * Re-meters exposure and white balance for ~2 s in Shared Camera mode, then locks both again.
+     * Every re-meter use is logged in metadata.json.
+     */
+    fun remeterExposure(reason: String = "manual_button") {
+        if (!isUsingSharedCamera) {
+            _hudState.update {
+                it.copy(
+                    statusToast = "Standard ARCore auto-exposure is active (shutter & ISO logged per photo)"
+                )
+            }
+            return
+        }
+        val frameNum = synchronized(stateLock) {
+            val ev = RemeterEventRecord(
+                timestampUtc = CaptureWriterPipeline.nowIsoUtc(),
+                frameNumber = segmentFrames.size,
+                reason = reason,
+            )
+            segmentRemeterEvents.add(ev)
+            segmentRemeterEvents.size
+        }
+        sharedCameraManager.settleThenLockExposure(SharedCameraManager.SETTLE_DURATION_MS)
+        _hudState.update {
+            it.copy(
+                remeterCount = frameNum,
+                exposureLockState = ExposureLockState.SETTLING,
+                statusToast = "Re-metering exposure & white balance (2s)…",
+            )
+        }
+    }
+
+    fun onSharedCameraSettingChanged(enabled: Boolean) {
+        if (enabled) {
+            sharedCameraDisabledForRun = false
+            sharedCameraFallbackRequested.set(false)
+        }
     }
 
     fun cycleOverlayMode() {
@@ -387,11 +662,18 @@ class ArCaptureController(
 
         synchronized(stateLock) {
             anchorManager.detachAll()
+            jumpDetector.reset()
+            poseHistory.clear()
             voxelMap.clear()
             pathPoints.clear()
             pins.clear()
             segmentFrames.clear()
             segmentDepthRecords.clear()
+            segmentRemeterEvents.clear()
+            segmentStartClocks = null
+            lastSegmentArcoreTsNs = -1L
+            lastSegmentElapsedRealtimeNs = -1L
+            lastSegmentWallEpochMs = 0L
 
             activeScanDir = scanDir
             activeSegmentDirs = segDirs
@@ -402,15 +684,32 @@ class ArCaptureController(
             skippedBlurs = 0
             lastCapturedPose = null
             lastRawDepthTimestampNs = -1L
+            lastSavedDepthTimestampNs = -1L
             lastPointCloudTimestampNs = -1L
             trackingLostSinceMs = 0L
             needsSegmentSplitOnNextGoodTracking = false
+            isPoseJumpActive = false
+            jumpJustRecoveredFlagForNextFrame = false
+            clearPendingCaptureWindow()
             lastVoxelGrowthMs = SystemClock.elapsedRealtime()
             lastKnownVoxelCount = 0
             cumulativeRotationWithoutTranslationDeg = 0f
             cumulativeTranslationMeters = 0f
             accumulatedElapsedMs = 0L
-            recordingStartWallMs = SystemClock.elapsedRealtime()
+            val nowStart = SystemClock.elapsedRealtime()
+            recordingStartWallMs = nowStart
+            lastSavedPhotoWallMs = nowStart
+            lastMovingWallMs = 0L
+            lastBlurRejectWallMs = 0L
+            lastQueueFullWallMs = 0L
+            lastDepthWaitWallMs = 0L
+            lastOverexposedTimeMs = 0L
+        }
+
+        locationLogger.startSegment(segDirs)
+
+        if (isUsingSharedCamera) {
+            sharedCameraManager.settleThenLockExposure(SharedCameraManager.SETTLE_DURATION_MS)
         }
 
         _hudState.update {
@@ -421,9 +720,14 @@ class ArCaptureController(
                 photoCount = 0,
                 depthCount = 0,
                 skippedBlurCount = 0,
+                remeterCount = 0,
                 elapsedMs = 0L,
                 showNewSegmentPrompt = false,
-                statusToast = "Recording ${scanDir.name} (Segment 1)",
+                statusToast = if (isUsingSharedCamera) {
+                    "Recording ${scanDir.name} — settling exposure (2s) then locking"
+                } else {
+                    "Recording ${scanDir.name} (Segment 1)"
+                },
             )
         }
         refreshTopDownMap(force = true)
@@ -433,17 +737,35 @@ class ArCaptureController(
         if (_hudState.value.recordingState != RecordingState.RECORDING) return
         synchronized(stateLock) {
             accumulatedElapsedMs += SystemClock.elapsedRealtime() - recordingStartWallMs
+            clearPendingCaptureWindow()
         }
-        _hudState.update { it.copy(recordingState = RecordingState.PAUSED) }
+        locationLogger.pauseSegment()
+        _hudState.update {
+            it.copy(
+                recordingState = RecordingState.PAUSED,
+                gpsStatus = locationLogger.status.value,
+            )
+        }
     }
 
     fun resumeRecording() {
         if (_hudState.value.recordingState != RecordingState.PAUSED) return
         synchronized(stateLock) {
-            recordingStartWallMs = SystemClock.elapsedRealtime()
-            lastVoxelGrowthMs = SystemClock.elapsedRealtime()
+            val nowResume = SystemClock.elapsedRealtime()
+            recordingStartWallMs = nowResume
+            lastVoxelGrowthMs = nowResume
+            lastSavedPhotoWallMs = nowResume
+            lastBlurRejectWallMs = 0L
+            lastQueueFullWallMs = 0L
+            lastDepthWaitWallMs = 0L
         }
-        _hudState.update { it.copy(recordingState = RecordingState.RECORDING) }
+        locationLogger.resumeSegment()
+        _hudState.update {
+            it.copy(
+                recordingState = RecordingState.RECORDING,
+                gpsStatus = locationLogger.status.value,
+            )
+        }
     }
 
     fun requestNewSegmentNow() {
@@ -459,6 +781,7 @@ class ArCaptureController(
         if (currentState != RecordingState.RECORDING && currentState != RecordingState.PAUSED) return
         if (!isFinalizing.compareAndSet(false, true)) return
 
+        val locSummary = locationLogger.stopSegment()
         val snapshotToFinalize: FinalizeSnapshot? = synchronized(stateLock) {
             if (currentState == RecordingState.RECORDING) {
                 accumulatedElapsedMs += SystemClock.elapsedRealtime() - recordingStartWallMs
@@ -466,15 +789,36 @@ class ArCaptureController(
             val segDirs = activeSegmentDirs
             if (segDirs != null && segmentFrames.isNotEmpty()) {
                 val corrected = anchorManager.computeCorrectedFrames(segmentFrames.toList())
+                val correctedDepths = AnchorDriftManager.applyCorrectionToDepthRecords(
+                    segmentDepthRecords.toList(),
+                    corrected,
+                )
+                val endClocks = if (lastSegmentArcoreTsNs > 0L && lastSegmentElapsedRealtimeNs > 0L) {
+                    ClockPair(
+                        arcoreTimestampNs = lastSegmentArcoreTsNs,
+                        elapsedRealtimeNs = lastSegmentElapsedRealtimeNs,
+                        utcTime = LocationHeadingLogger.formatUtcIsoMillis(lastSegmentWallEpochMs),
+                    )
+                } else {
+                    null
+                }
                 FinalizeSnapshot(
                     segDirs = segDirs,
                     correctedFrames = corrected,
-                    depthRecords = segmentDepthRecords.toList(),
+                    depthRecords = correctedDepths,
                     intrinsics = lastIntrinsics,
                     plyVertices = voxelMap.exportPlyVertices(),
                     createdUtc = activeSegmentCreatedUtc,
                     imageWidth = selectedCpuWidth.coerceAtLeast(lastIntrinsics.width),
                     imageHeight = selectedCpuHeight.coerceAtLeast(lastIntrinsics.height),
+                    cameraMode = if (isUsingSharedCamera) "SHARED_CAMERA" else "STANDARD_ARCORE",
+                    exposureLocked = isUsingSharedCamera && sharedCameraManager.lockState == ExposureLockState.LOCKED,
+                    remeterEvents = segmentRemeterEvents.toList(),
+                    gpsPointCount = locSummary.gpsPointCount,
+                    headingSampleCount = locSummary.headingSampleCount,
+                    gpsPermissionGranted = locSummary.gpsPermissionGranted,
+                    segmentStartClocks = segmentStartClocks,
+                    segmentEndClocks = endClocks,
                 )
             } else {
                 null
@@ -484,7 +828,9 @@ class ArCaptureController(
         _hudState.update {
             it.copy(
                 recordingState = RecordingState.FINALIZING,
-                statusToast = "Applying anchor drift corrections & saving final files…",
+                finalizingProgress = 0f,
+                finalizingLabel = "Applying anchor corrections & rebuilding 2.5 cm point cloud…",
+                statusToast = null,
             )
         }
 
@@ -505,6 +851,22 @@ class ArCaptureController(
                             imageWidth = snapshotToFinalize.imageWidth,
                             imageHeight = snapshotToFinalize.imageHeight,
                             completion = done,
+                            onProgress = { progress, label ->
+                                _hudState.update {
+                                    it.copy(
+                                        finalizingProgress = progress.coerceIn(0f, 1f),
+                                        finalizingLabel = label,
+                                    )
+                                }
+                            },
+                            cameraMode = snapshotToFinalize.cameraMode,
+                            exposureLocked = snapshotToFinalize.exposureLocked,
+                            remeterEvents = snapshotToFinalize.remeterEvents,
+                            gpsPointCount = snapshotToFinalize.gpsPointCount,
+                            headingSampleCount = snapshotToFinalize.headingSampleCount,
+                            gpsPermissionGranted = snapshotToFinalize.gpsPermissionGranted,
+                            segmentStartClocks = snapshotToFinalize.segmentStartClocks,
+                            segmentEndClocks = snapshotToFinalize.segmentEndClocks,
                         )
                     )
                 }
@@ -515,13 +877,24 @@ class ArCaptureController(
                     activeSegmentDirs = null
                     segmentFrames.clear()
                     segmentDepthRecords.clear()
+                    segmentRemeterEvents.clear()
+                    segmentStartClocks = null
+                    lastSegmentArcoreTsNs = -1L
+                    lastSegmentElapsedRealtimeNs = -1L
+                    lastSegmentWallEpochMs = 0L
                     lastCapturedPose = null
+                    clearPendingCaptureWindow()
+                }
+                if (isUsingSharedCamera) {
+                    sharedCameraManager.unlockForIdlePreview()
                 }
                 isFinalizing.set(false)
                 onScanSaved()
                 _hudState.update {
                     it.copy(
                         recordingState = RecordingState.IDLE,
+                        finalizingProgress = null,
+                        finalizingLabel = null,
                         showNewSegmentPrompt = false,
                         statusToast = "Scan saved (${it.photoCount} photos across ${it.segmentIndex} segment(s))",
                     )
@@ -539,6 +912,19 @@ class ArCaptureController(
         val tracking = camera.trackingState
         val isGoodTracking = tracking == TrackingState.TRACKING
         val recState = _hudState.value.recordingState
+
+        if (isUsingSharedCamera) {
+            sharedCameraFrameCount++
+            if (isGoodTracking) {
+                sharedCameraSawTracking = true
+            } else if (!sharedCameraSawTracking &&
+                sharedCameraStartedMs > 0L &&
+                nowMs - sharedCameraStartedMs >= SHARED_CAMERA_TRACKING_WATCHDOG_MS
+            ) {
+                requestFallbackToStandardArCore("tracking did not initialize in Shared Camera mode")
+                return
+            }
+        }
 
         // Poll storage & thermal health every 2 seconds
         if (nowMs - lastHealthPollMs >= 2_000L) {
@@ -583,6 +969,23 @@ class ArCaptureController(
             lastKnownCameraPose = cameraPose
 
             val frameTsNs = frame.timestamp
+            val frameElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
+            val frameWallEpochMs = System.currentTimeMillis()
+            if (recState == RecordingState.RECORDING) {
+                synchronized(stateLock) {
+                    if (segmentStartClocks == null) {
+                        segmentStartClocks = ClockPair(
+                            arcoreTimestampNs = frameTsNs,
+                            elapsedRealtimeNs = frameElapsedRealtimeNs,
+                            utcTime = LocationHeadingLogger.formatUtcIsoMillis(frameWallEpochMs),
+                        )
+                    }
+                    lastSegmentArcoreTsNs = frameTsNs
+                    lastSegmentElapsedRealtimeNs = frameElapsedRealtimeNs
+                    lastSegmentWallEpochMs = frameWallEpochMs
+                }
+            }
+            poseHistory.record(frameTsNs, cameraPose)
             var linearSpeedMps = 0f
             var angularSpeedDegPs = 0f
             val prevPose = lastFramePose
@@ -593,6 +996,13 @@ class ArCaptureController(
                     val dAngle = PoseData.rotationAngleDegrees(prevPose, cameraPose)
                     linearSpeedMps = dDist / dtSec
                     angularSpeedDegPs = dAngle / dtSec
+
+                    if (isUsingSharedCamera && !sharedCameraSawDepth && dDist > 0.005f) {
+                        sharedCameraTranslatedMeters += dDist
+                        if (sharedCameraMovingSinceMs == 0L && sharedCameraTranslatedMeters >= 0.15f) {
+                            sharedCameraMovingSinceMs = nowMs
+                        }
+                    }
 
                     if (dDist < 0.03f) {
                         cumulativeRotationWithoutTranslationDeg += dAngle
@@ -608,6 +1018,9 @@ class ArCaptureController(
             lastFramePose = cameraPose
             lastFrameTimestampNs = frameTsNs
 
+            if (linearSpeedMps > 0.08f || angularSpeedDegPs > 4.0f) {
+                lastMovingWallMs = nowMs
+            }
             if (linearSpeedMps > 1.35f || angularSpeedDegPs > 65.0f) {
                 lastSlowDownTimeMs = nowMs
             }
@@ -652,6 +1065,7 @@ class ArCaptureController(
             var freshDepthWidth = 0
             var freshDepthHeight = 0
             var freshDepthTsNs = -1L
+            var freshDepthPose: PoseData = cameraPose
 
             if (isDepthSupported) {
                 try {
@@ -664,6 +1078,7 @@ class ArCaptureController(
                                 freshDepthTsNs = depthTs
                                 freshDepthMm = ImageProcessing.extractRawDepth16Bit(depthImg)
                                 freshConfidence = ImageProcessing.extractConfidence8Bit(confImg)
+                                freshDepthPose = poseHistory.interpolateAt(depthTs, cameraPose)
                                 lastRawDepthTimestampNs = depthTs
                             }
                         }
@@ -674,9 +1089,58 @@ class ArCaptureController(
                 }
             }
 
-            // Determine whether auto-capture criteria (20 cm or 8 deg) are met
             val settings = currentSettings
-            val shouldAttemptCapture = if (recState == RecordingState.RECORDING) {
+
+            // Evaluate tracking jump (kinematics + depth-vs-map >25cm disagreement) while recording
+            var poseJumpBlocked = false
+            if (recState == RecordingState.RECORDING) {
+                val depthAgreement = if (freshDepthMm != null && freshConfidence != null) {
+                    val depthIntr = cpuIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
+                    voxelMap.evaluateDepthAgreement(
+                        depthMm = freshDepthMm,
+                        confidence = freshConfidence,
+                        depthWidth = freshDepthWidth,
+                        depthHeight = freshDepthHeight,
+                        depthIntrinsics = depthIntr,
+                        cameraPose = freshDepthPose,
+                        minConfidence = settings.minDepthConfidence,
+                        maxDepthMeters = 5.0f,
+                        toleranceMeters = 0.25f,
+                    )
+                } else {
+                    null
+                }
+                val jumpEval = jumpDetector.evaluate(
+                    pose = cameraPose,
+                    timestampNs = frameTsNs,
+                    nowMs = nowMs,
+                    depthAgreement = depthAgreement,
+                    depthAvailable = isDepthSupported,
+                )
+                isPoseJumpActive = jumpEval.isJumpActive
+                poseJumpBlocked = jumpEval.isJumpActive
+                if (jumpEval.newlyTriggered) {
+                    vibrateAlert()
+                }
+                if (jumpEval.recovered) {
+                    jumpJustRecoveredFlagForNextFrame = true
+                    _hudState.update { it.copy(statusToast = "Position matched map — resumed capturing") }
+                }
+                if (jumpEval.shouldStartNewSegment && synchronized(stateLock) { segmentFrames.isNotEmpty() }) {
+                    startNextSegmentInSameScan()
+                    poseJumpBlocked = false
+                    isPoseJumpActive = false
+                }
+            } else {
+                isPoseJumpActive = false
+            }
+
+            if (poseJumpBlocked) {
+                clearPendingCaptureWindow()
+            }
+
+            // Determine whether auto-capture criteria (20 cm or 8 deg) are met
+            val isPhotoDue = if (recState == RecordingState.RECORDING && !poseJumpBlocked) {
                 val prevCap = lastCapturedPose
                 if (prevCap == null) {
                     true
@@ -686,6 +1150,7 @@ class ArCaptureController(
                     moved >= settings.moveThresholdMeters || turned >= settings.turnThresholdDegrees
                 }
             } else {
+                clearPendingCaptureWindow()
                 false
             }
 
@@ -694,177 +1159,254 @@ class ArCaptureController(
             var capturedWidthForColor = 0
             var capturedHeightForColor = 0
 
-            if (shouldAttemptCapture) {
-                try {
-                    frame.acquireCameraImage().use { cpuImg ->
-                        val imgW = cpuImg.width
-                        val imgH = cpuImg.height
-                        val yPlane = cpuImg.planes[0]
-                        val quality = ImageProcessing.computeSharpnessAndLuma(
-                            yBuffer = yPlane.buffer,
-                            width = imgW,
-                            height = imgH,
-                            rowStride = yPlane.rowStride,
-                            pixelStride = yPlane.pixelStride,
+            if (isPhotoDue) {
+                lastMovingWallMs = nowMs
+                if (photoDueSinceMs == 0L) {
+                    photoDueSinceMs = nowMs
+                }
+                val waitedMs = nowMs - photoDueSinceMs
+                val hasUnusedFreshDepth = isDepthSupported &&
+                    freshDepthMm != null &&
+                    freshConfidence != null &&
+                    freshDepthTsNs > 0L &&
+                    freshDepthTsNs != lastSavedDepthTimestampNs
+                val waitWindowTimedOut = !isDepthSupported || waitedMs >= DEPTH_WAIT_WINDOW_MS
+
+                // After 2 s without a saved photo while moving, ease sharpness slightly
+                // while enforcing HARD_BLUR_FLOOR so badly blurred photos are never saved.
+                val inPhotoGap = lastSavedPhotoWallMs > 0L && (nowMs - lastSavedPhotoWallMs >= PHOTO_GAP_WARNING_MS)
+                val effectiveSharpnessThreshold = if (inPhotoGap) {
+                    minOf(
+                        settings.minSharpnessThreshold,
+                        maxOf(settings.minSharpnessThreshold * 0.72, HARD_BLUR_FLOOR),
+                    )
+                } else {
+                    settings.minSharpnessThreshold
+                }
+
+                // Sample current RGB frame when:
+                // - we are committing now (fresh depth arrived or 0.5 s timeout elapsed), OR
+                // - we don't have a sharp candidate yet, OR
+                // - ~75 ms elapsed since last buffered sharp candidate while waiting for depth
+                val shouldSampleCurrentRgb = hasUnusedFreshDepth ||
+                    waitWindowTimedOut ||
+                    pendingSharpFrames.isEmpty() ||
+                    (nowMs - lastCandidateSampleMs >= CANDIDATE_SAMPLE_INTERVAL_MS)
+
+                var currentSharpCandidate: PendingSharpFrame? = null
+                if (shouldSampleCurrentRgb) {
+                    lastCandidateSampleMs = nowMs
+                    currentSharpCandidate = acquireSharpCandidate(
+                        frame = frame,
+                        frameTsNs = frameTsNs,
+                        elapsedRealtimeNs = frameElapsedRealtimeNs,
+                        rawArPose = rawArPose,
+                        cameraPose = cameraPose,
+                        cpuIntrinsics = cpuIntrinsics,
+                        trackingName = tracking.name,
+                        sharpnessThreshold = effectiveSharpnessThreshold,
+                        nowMs = nowMs,
+                    )
+                    if (currentSharpCandidate != null && !hasUnusedFreshDepth && !waitWindowTimedOut) {
+                        addPendingSharpCandidate(currentSharpCandidate)
+                    }
+                }
+
+                // Decide whether to commit a photo on this frame
+                val commitFrame: PendingSharpFrame?
+                val commitWithDepth: Boolean
+                if (hasUnusedFreshDepth) {
+                    // Pick the sharp frame closest in time to freshDepthTsNs (never reusing old depth)
+                    commitFrame = selectClosestSharpCandidate(
+                        targetTimestampNs = freshDepthTsNs,
+                        currentCandidate = currentSharpCandidate,
+                    )
+                    commitWithDepth = commitFrame != null
+                } else if (waitWindowTimedOut) {
+                    // 0.5 s elapsed without new depth: save best sharp frame anyway with has_depth = 0
+                    commitFrame = currentSharpCandidate ?: pendingSharpFrames.lastOrNull()
+                    commitWithDepth = false
+                } else {
+                    if (pendingSharpFrames.isNotEmpty()) {
+                        lastDepthWaitWallMs = nowMs
+                    }
+                    commitFrame = null
+                    commitWithDepth = false
+                }
+
+                if (commitFrame != null) {
+                    val segDirs = synchronized(stateLock) { activeSegmentDirs }
+                    if (segDirs != null) {
+                        val nextFrameNum = synchronized(stateLock) { segmentFrames.size + 1 }
+                        val baseName = NerfstudioFormatters.frameBaseName(nextFrameNum)
+                        val attachment = anchorManager.attachToNearestOrCreate(
+                            session = arSession,
+                            rawArPose = commitFrame.rawArPose,
+                            originalCameraPose = commitFrame.cameraPose,
                         )
-                        if (quality.meanLuma < 38.0) {
-                            lastTooDarkTimeMs = nowMs
+                        val frameRecord = CapturedFrameRecord(
+                            frameNumber = nextFrameNum,
+                            filePath = "images/$baseName.jpg",
+                            timestampNs = commitFrame.timestampNs,
+                            intrinsics = commitFrame.intrinsics,
+                            originalPose = commitFrame.cameraPose,
+                            finalPose = commitFrame.cameraPose,
+                            anchorId = attachment?.anchorId,
+                            relativeToAnchorPose = attachment?.relativeToAnchorPose,
+                            trackingState = commitFrame.trackingName,
+                            sharpness = commitFrame.sharpness,
+                            exposureTimeNs = commitFrame.exposureTimeNs,
+                            iso = commitFrame.iso,
+                            hasDepth = commitWithDepth,
+                            poseJump = jumpJustRecoveredFlagForNextFrame,
+                            elapsedRealtimeNs = commitFrame.elapsedRealtimeNs,
+                        )
+
+                        val depthRec = if (commitWithDepth && freshDepthMm != null && freshConfidence != null) {
+                            val depthIntr = commitFrame.intrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
+                            DepthFrameRecord(
+                                frameNumber = nextFrameNum,
+                                depthFilePath = "depth/$baseName.png",
+                                confidenceFilePath = "confidence/$baseName.png",
+                                depthTimestampNs = freshDepthTsNs,
+                                depthWidth = freshDepthWidth,
+                                depthHeight = freshDepthHeight,
+                                depthIntrinsics = depthIntr,
+                                originalDepthPose = freshDepthPose,
+                                finalDepthPose = freshDepthPose,
+                            )
+                        } else {
+                            null
                         }
 
-                        if (quality.laplacianVariance < settings.minSharpnessThreshold) {
-                            // Blurry frame: skip and immediately try next frame!
-                            skippedBlurs++
-                            consecutiveBlurSkips++
-                            if (consecutiveBlurSkips >= 3) {
-                                lastSlowDownTimeMs = nowMs
+                        val snapshotFrames = synchronized(stateLock) {
+                            val copy = ArrayList(segmentFrames)
+                            copy.add(frameRecord)
+                            copy
+                        }
+                        val depthSoFar = synchronized(stateLock) {
+                            segmentDepthRecords.size + if (depthRec != null) 1 else 0
+                        }
+
+                        val remeterSnapshot = synchronized(stateLock) { segmentRemeterEvents.toList() }
+                        val locSnap = locationLogger.currentSegmentSummary()
+                        val startClocksSnap = synchronized(stateLock) { segmentStartClocks }
+                        val endClocksSnap = synchronized(stateLock) {
+                            if (lastSegmentArcoreTsNs > 0L && lastSegmentElapsedRealtimeNs > 0L) {
+                                ClockPair(
+                                    arcoreTimestampNs = lastSegmentArcoreTsNs,
+                                    elapsedRealtimeNs = lastSegmentElapsedRealtimeNs,
+                                    utcTime = LocationHeadingLogger.formatUtcIsoMillis(lastSegmentWallEpochMs),
+                                )
+                            } else {
+                                null
                             }
+                        }
+                        val enqueued = writerPipeline.tryEnqueueFrame(
+                            WriterCommand.SaveFrame(
+                                segmentDirs = segDirs,
+                                frameRecord = frameRecord,
+                                nv21Bytes = commitFrame.nv21,
+                                imageWidth = commitFrame.width,
+                                imageHeight = commitFrame.height,
+                                depthRecord = depthRec,
+                                depthMm = if (commitWithDepth) freshDepthMm else null,
+                                confidenceBytes = if (commitWithDepth) freshConfidence else null,
+                                currentSegmentFramesSnapshot = snapshotFrames,
+                                depthModeName = if (isDepthSupported) "AUTOMATIC_RAW_DEPTH" else "FEATURE_POINTS_FALLBACK",
+                                settings = settings,
+                                createdIsoUtc = activeSegmentCreatedUtc,
+                                totalDepthSavedSoFar = depthSoFar,
+                                cameraMode = if (isUsingSharedCamera) "SHARED_CAMERA" else "STANDARD_ARCORE",
+                                exposureLocked = isUsingSharedCamera && sharedCameraManager.lockState == ExposureLockState.LOCKED,
+                                remeterEvents = remeterSnapshot,
+                                gpsPointCount = locSnap.gpsPointCount,
+                                headingSampleCount = locSnap.headingSampleCount,
+                                gpsPermissionGranted = locSnap.gpsPermissionGranted,
+                                segmentStartClocks = startClocksSnap,
+                                segmentEndClocks = endClocksSnap,
+                            )
+                        )
+                        if (enqueued) {
+                            synchronized(stateLock) {
+                                segmentFrames.add(frameRecord)
+                                if (depthRec != null) {
+                                    segmentDepthRecords.add(depthRec)
+                                    totalDepthAcrossScan++
+                                    lastSavedDepthTimestampNs = freshDepthTsNs
+                                }
+                                totalPhotosAcrossScan++
+                                lastCapturedPose = commitFrame.cameraPose
+                            }
+                            jumpJustRecoveredFlagForNextFrame = false
+                            lastSavedPhotoWallMs = nowMs
+                            lastBlurRejectWallMs = 0L
+                            lastQueueFullWallMs = 0L
+                            lastDepthWaitWallMs = 0L
+                            clearPendingCaptureWindow()
+                            capturedPhotoNumber = nextFrameNum
+                            capturedNv21ForColor = commitFrame.nv21
+                            capturedWidthForColor = commitFrame.width
+                            capturedHeightForColor = commitFrame.height
                         } else {
-                            consecutiveBlurSkips = 0
-                            // Copy NV21 while CPU Image is open; .use{} releases ARCore Image promptly!
-                            val nv21 = ImageProcessing.yuv420888ToNv21(cpuImg)
-                            val scaledIntrinsics = cpuIntrinsics.scaledTo(imgW, imgH)
-
-                            // Extract optional exposure time and ISO from ARCore imageMetadata
-                            var exposureNs: Long? = null
-                            var isoVal: Int? = null
-                            try {
-                                val metadata = frame.imageMetadata
-                                exposureNs = try {
-                                    metadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME)
-                                } catch (_: MetadataNotFoundException) {
-                                    null
-                                }
-                                isoVal = try {
-                                    metadata.getInt(ImageMetadata.SENSOR_SENSITIVITY)
-                                } catch (_: MetadataNotFoundException) {
-                                    null
-                                }
-                            } catch (_: Exception) {
-                            }
-
-                            val segDirs = synchronized(stateLock) { activeSegmentDirs }
-                            if (segDirs != null) {
-                                val nextFrameNum = synchronized(stateLock) { segmentFrames.size + 1 }
-                                val baseName = NerfstudioFormatters.frameBaseName(nextFrameNum)
-                                val attachment = anchorManager.attachToNearestOrCreate(
-                                    session = arSession,
-                                    rawArPose = rawArPose,
-                                    originalCameraPose = cameraPose,
-                                )
-                                val frameRecord = CapturedFrameRecord(
-                                    frameNumber = nextFrameNum,
-                                    filePath = "images/$baseName.jpg",
-                                    timestampNs = frameTsNs,
-                                    intrinsics = scaledIntrinsics,
-                                    originalPose = cameraPose,
-                                    finalPose = cameraPose,
-                                    anchorId = attachment?.anchorId,
-                                    relativeToAnchorPose = attachment?.relativeToAnchorPose,
-                                    trackingState = tracking.name,
-                                    sharpness = quality.laplacianVariance,
-                                    exposureTimeNs = exposureNs,
-                                    iso = isoVal,
-                                )
-
-                                val depthRec = if (freshDepthMm != null && freshConfidence != null) {
-                                    val depthIntr = scaledIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
-                                    DepthFrameRecord(
-                                        frameNumber = nextFrameNum,
-                                        depthFilePath = "depth/$baseName.png",
-                                        confidenceFilePath = "confidence/$baseName.png",
-                                        depthTimestampNs = freshDepthTsNs,
-                                        depthWidth = freshDepthWidth,
-                                        depthHeight = freshDepthHeight,
-                                        depthIntrinsics = depthIntr,
-                                        cameraPose = cameraPose,
-                                    )
-                                } else {
-                                    null
-                                }
-
-                                val snapshotFrames = synchronized(stateLock) {
-                                    val copy = ArrayList(segmentFrames)
-                                    copy.add(frameRecord)
-                                    copy
-                                }
-                                val depthSoFar = synchronized(stateLock) {
-                                    segmentDepthRecords.size + if (depthRec != null) 1 else 0
-                                }
-
-                                val enqueued = writerPipeline.tryEnqueueFrame(
-                                    WriterCommand.SaveFrame(
-                                        segmentDirs = segDirs,
-                                        frameRecord = frameRecord,
-                                        nv21Bytes = nv21,
-                                        imageWidth = imgW,
-                                        imageHeight = imgH,
-                                        depthRecord = depthRec,
-                                        depthMm = freshDepthMm,
-                                        confidenceBytes = freshConfidence,
-                                        currentSegmentFramesSnapshot = snapshotFrames,
-                                        depthModeName = if (isDepthSupported) "AUTOMATIC_RAW_DEPTH" else "FEATURE_POINTS_FALLBACK",
-                                        settings = settings,
-                                        createdIsoUtc = activeSegmentCreatedUtc,
-                                        totalDepthSavedSoFar = depthSoFar,
-                                    )
-                                )
-                                if (enqueued) {
-                                    synchronized(stateLock) {
-                                        segmentFrames.add(frameRecord)
-                                        if (depthRec != null) {
-                                            segmentDepthRecords.add(depthRec)
-                                            totalDepthAcrossScan++
-                                        }
-                                        totalPhotosAcrossScan++
-                                        lastCapturedPose = cameraPose
-                                    }
-                                    capturedPhotoNumber = nextFrameNum
-                                    capturedNv21ForColor = nv21
-                                    capturedWidthForColor = imgW
-                                    capturedHeightForColor = imgH
-                                } else {
-                                    // Bounded background queue is full: ask user to slow down!
-                                    lastSlowDownTimeMs = nowMs
-                                }
-                            }
+                            // Bounded background queue is full: ask user to slow down!
+                            lastSlowDownTimeMs = nowMs
+                            lastQueueFullWallMs = nowMs
                         }
                     }
-                } catch (_: NotYetAvailableException) {
-                } catch (_: Exception) {
                 }
+            } else if (recState == RecordingState.RECORDING && nowMs - lastExposureProbeMs >= 500L) {
+                // Lightweight periodic exposure check while locked so over/underexposure warns immediately
+                lastExposureProbeMs = nowMs
+                probeExposureOnly(frame, nowMs)
             }
 
-            // Update sparse 10 cm voxel map using ONLY NEW depth frames (or feature points fallback)
-            if (isDepthSupported) {
-                if (freshDepthMm != null && freshConfidence != null) {
-                    val depthIntr = cpuIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
-                    voxelMap.integrateRawDepth(
-                        depthMm = freshDepthMm!!,
-                        confidence = freshConfidence!!,
-                        depthWidth = freshDepthWidth,
-                        depthHeight = freshDepthHeight,
-                        depthIntrinsics = depthIntr,
-                        cameraPose = cameraPose,
-                        minConfidence = settings.minDepthConfidence,
-                        maxDepthMeters = settings.maxDepthMeters,
-                        savedPhotoNumber = capturedPhotoNumber,
-                        nv21Color = capturedNv21ForColor,
-                        colorWidth = capturedWidthForColor,
-                        colorHeight = capturedHeightForColor,
-                    )
-                }
-            } else {
-                // Fallback to ARCore feature points when Raw Depth is unsupported
-                frame.acquirePointCloud().use { cloud ->
-                    val ts = cloud.timestamp
-                    if (ts != lastPointCloudTimestampNs || capturedPhotoNumber != null) {
-                        lastPointCloudTimestampNs = ts
-                        voxelMap.integrateFeaturePoints(
-                            pointsBuffer = cloud.points,
-                            cameraPose = cameraPose,
+            // Runtime verification that Raw Depth actually arrives in Shared Camera mode once moving
+            if (freshDepthMm != null) {
+                sharedCameraSawDepth = true
+            } else if (isUsingSharedCamera &&
+                isDepthSupported &&
+                !sharedCameraSawDepth &&
+                sharedCameraTranslatedMeters >= 0.45f &&
+                sharedCameraMovingSinceMs > 0L &&
+                nowMs - sharedCameraMovingSinceMs >= SHARED_CAMERA_DEPTH_WATCHDOG_MS
+            ) {
+                requestFallbackToStandardArCore("Raw Depth did not arrive in Shared Camera mode")
+            }
+
+            // Update sparse 10 cm voxel map ONLY when not in a flagged pose jump
+            if (!poseJumpBlocked) {
+                if (isDepthSupported) {
+                    if (freshDepthMm != null && freshConfidence != null) {
+                        val depthIntr = cpuIntrinsics.scaledTo(freshDepthWidth, freshDepthHeight)
+                        voxelMap.integrateRawDepth(
+                            depthMm = freshDepthMm,
+                            confidence = freshConfidence,
+                            depthWidth = freshDepthWidth,
+                            depthHeight = freshDepthHeight,
+                            depthIntrinsics = depthIntr,
+                            cameraPose = freshDepthPose,
+                            minConfidence = settings.minDepthConfidence,
                             maxDepthMeters = settings.maxDepthMeters,
                             savedPhotoNumber = capturedPhotoNumber,
+                            nv21Color = capturedNv21ForColor,
+                            colorWidth = capturedWidthForColor,
+                            colorHeight = capturedHeightForColor,
                         )
+                    }
+                } else {
+                    // Fallback to ARCore feature points when Raw Depth is unsupported
+                    frame.acquirePointCloud().use { cloud ->
+                        val ts = cloud.timestamp
+                        if (ts != lastPointCloudTimestampNs || capturedPhotoNumber != null) {
+                            lastPointCloudTimestampNs = ts
+                            voxelMap.integrateFeaturePoints(
+                                pointsBuffer = cloud.points,
+                                cameraPose = cameraPose,
+                                maxDepthMeters = settings.maxDepthMeters,
+                                savedPhotoNumber = capturedPhotoNumber,
+                            )
+                        }
                     }
                 }
             }
@@ -891,19 +1433,43 @@ class ArCaptureController(
     }
 
     private fun startNextSegmentInSameScan() {
+        val prevLocSummary = locationLogger.stopSegment()
+        var startedNewSegDirs: SegmentDirs? = null
         val prevSnapshot = synchronized(stateLock) {
             val scanDir = activeScanDir ?: return
             val prevSegDirs = activeSegmentDirs
+            val endClocks = if (lastSegmentArcoreTsNs > 0L && lastSegmentElapsedRealtimeNs > 0L) {
+                ClockPair(
+                    arcoreTimestampNs = lastSegmentArcoreTsNs,
+                    elapsedRealtimeNs = lastSegmentElapsedRealtimeNs,
+                    utcTime = LocationHeadingLogger.formatUtcIsoMillis(lastSegmentWallEpochMs),
+                )
+            } else {
+                null
+            }
             val corrected = if (prevSegDirs != null && segmentFrames.isNotEmpty()) {
+                val correctedFrames = anchorManager.computeCorrectedFrames(segmentFrames.toList())
+                val correctedDepths = AnchorDriftManager.applyCorrectionToDepthRecords(
+                    segmentDepthRecords.toList(),
+                    correctedFrames,
+                )
                 FinalizeSnapshot(
                     segDirs = prevSegDirs,
-                    correctedFrames = anchorManager.computeCorrectedFrames(segmentFrames.toList()),
-                    depthRecords = segmentDepthRecords.toList(),
+                    correctedFrames = correctedFrames,
+                    depthRecords = correctedDepths,
                     intrinsics = lastIntrinsics,
                     plyVertices = voxelMap.exportPlyVertices(),
                     createdUtc = activeSegmentCreatedUtc,
                     imageWidth = selectedCpuWidth.coerceAtLeast(lastIntrinsics.width),
                     imageHeight = selectedCpuHeight.coerceAtLeast(lastIntrinsics.height),
+                    cameraMode = if (isUsingSharedCamera) "SHARED_CAMERA" else "STANDARD_ARCORE",
+                    exposureLocked = isUsingSharedCamera && sharedCameraManager.lockState == ExposureLockState.LOCKED,
+                    remeterEvents = segmentRemeterEvents.toList(),
+                    gpsPointCount = prevLocSummary.gpsPointCount,
+                    headingSampleCount = prevLocSummary.headingSampleCount,
+                    gpsPermissionGranted = prevLocSummary.gpsPermissionGranted,
+                    segmentStartClocks = segmentStartClocks,
+                    segmentEndClocks = endClocks,
                 )
             } else {
                 null
@@ -912,22 +1478,40 @@ class ArCaptureController(
             val newSegIndex = activeSegmentIndex + 1
             val newSegDirs = storageManager.createSegmentFolder(scanDir, newSegIndex)
                 ?: return
+            startedNewSegDirs = newSegDirs
 
             anchorManager.detachAll()
+            jumpDetector.reset()
+            poseHistory.clear()
             voxelMap.clear()
             pathPoints.clear()
             pins.clear()
             segmentFrames.clear()
             segmentDepthRecords.clear()
+            segmentRemeterEvents.clear()
+            segmentStartClocks = null
+            lastSegmentArcoreTsNs = -1L
+            lastSegmentElapsedRealtimeNs = -1L
+            lastSegmentWallEpochMs = 0L
 
             activeSegmentIndex = newSegIndex
             activeSegmentDirs = newSegDirs
             activeSegmentCreatedUtc = CaptureWriterPipeline.nowIsoUtc()
             lastCapturedPose = null
+            isPoseJumpActive = false
+            jumpJustRecoveredFlagForNextFrame = false
+            clearPendingCaptureWindow()
+            val nowSplit = SystemClock.elapsedRealtime()
+            lastSavedPhotoWallMs = nowSplit
+            lastBlurRejectWallMs = 0L
+            lastQueueFullWallMs = 0L
+            lastDepthWaitWallMs = 0L
             lastKnownVoxelCount = 0
-            lastVoxelGrowthMs = SystemClock.elapsedRealtime()
+            lastVoxelGrowthMs = nowSplit
             prevSnapshotPair(corrected, newSegIndex)
         }
+
+        startedNewSegDirs?.let { locationLogger.startSegment(it) }
 
         val (toFinalize, newSegIndex) = prevSnapshot
         if (toFinalize != null) {
@@ -945,6 +1529,14 @@ class ArCaptureController(
                         imageWidth = toFinalize.imageWidth,
                         imageHeight = toFinalize.imageHeight,
                         completion = CompletableDeferred(),
+                        cameraMode = toFinalize.cameraMode,
+                        exposureLocked = toFinalize.exposureLocked,
+                        remeterEvents = toFinalize.remeterEvents,
+                        gpsPointCount = toFinalize.gpsPointCount,
+                        headingSampleCount = toFinalize.headingSampleCount,
+                        gpsPermissionGranted = toFinalize.gpsPermissionGranted,
+                        segmentStartClocks = toFinalize.segmentStartClocks,
+                        segmentEndClocks = toFinalize.segmentEndClocks,
                     )
                 )
             }
@@ -968,6 +1560,8 @@ class ArCaptureController(
 
         if (!isGoodTracking && recState != RecordingState.IDLE) {
             warnings.add("Tracking lost, go back to where you were")
+        } else if (isPoseJumpActive && recState == RecordingState.RECORDING) {
+            warnings.add("Position jumped, go back to where you were")
         }
         if (latestHealth.isPhoneTooHot) {
             warnings.add("Phone too hot")
@@ -978,12 +1572,17 @@ class ArCaptureController(
         if (nowMs - lastSlowDownTimeMs < 1_800L) {
             warnings.add("Slow down")
         }
+        val lockedNow = isUsingSharedCamera && sharedCameraManager.lockState == ExposureLockState.LOCKED
+        if (nowMs - lastOverexposedTimeMs < 2_200L) {
+            warnings.add(if (lockedNow) "Overexposed — tap Re-meter" else "Overexposed")
+        }
         if (nowMs - lastTooDarkTimeMs < 2_200L) {
-            warnings.add("Too dark")
+            warnings.add(if (lockedNow) "Underexposed — tap Re-meter" else "Too dark")
         }
 
         // Pixel 8 Pro stereo-from-motion hint when map isn't filling in
         val mapStalled = isGoodTracking &&
+            !isPoseJumpActive &&
             (nowMs - lastVoxelGrowthMs > 3_500L) &&
             (cumulativeRotationWithoutTranslationDeg > 28f || lastKnownVoxelCount < 35)
         if (mapStalled && warnings.isEmpty()) {
@@ -999,23 +1598,68 @@ class ArCaptureController(
         }
 
         val showSplitPrompt = recState == RecordingState.RECORDING &&
-            !isGoodTracking &&
-            trackingLostSinceMs > 0L &&
-            (nowMs - trackingLostSinceMs >= 3_500L) &&
+            ((!isGoodTracking && trackingLostSinceMs > 0L && (nowMs - trackingLostSinceMs >= 3_500L)) || isPoseJumpActive) &&
             synchronized(stateLock) { segmentFrames.isNotEmpty() }
+
+        // 2-second photo gap reason while moving: blurry, tracking, depth, or storage queue
+        val gapMs = if (recState == RecordingState.RECORDING && lastSavedPhotoWallMs > 0L) {
+            nowMs - lastSavedPhotoWallMs
+        } else {
+            0L
+        }
+        val isMovingRecently = (nowMs - lastMovingWallMs <= 1_800L) || !isGoodTracking || isPoseJumpActive
+        val photoGapReason: String? = if (recState == RecordingState.RECORDING && gapMs >= PHOTO_GAP_WARNING_MS && isMovingRecently) {
+            val reason = when {
+                !isGoodTracking || isPoseJumpActive -> "tracking"
+                nowMs - lastQueueFullWallMs <= 2_500L || writerPipeline.getPendingQueueSize() >= 4 -> "storage queue"
+                nowMs - lastBlurRejectWallMs <= 2_000L -> "blurry"
+                nowMs - lastDepthWaitWallMs <= 2_000L || (photoDueSinceMs > 0L && isDepthSupported) -> "depth"
+                else -> null
+            }
+            if (reason != null) {
+                val sec = gapMs / 1000L
+                "No photo for ${sec}s: $reason"
+            } else {
+                null
+            }
+        } else {
+            null
+        }
 
         _hudState.update {
             it.copy(
                 trackingState = tracking.name,
-                isTrackingGood = isGoodTracking,
+                isTrackingGood = isGoodTracking && !isPoseJumpActive,
                 photoCount = totalPhotosAcrossScan,
                 depthCount = totalDepthAcrossScan,
                 skippedBlurCount = skippedBlurs,
                 elapsedMs = elapsed,
                 freeStorageBytes = latestHealth.freeStorageBytes,
                 activeWarnings = warnings,
+                photoGapReason = photoGapReason,
                 showNewSegmentPrompt = showSplitPrompt,
+                gpsStatus = locationLogger.status.value,
             )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrateAlert() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(VibratorManager::class.java)
+                vm?.defaultVibrator?.vibrate(
+                    VibrationEffect.createOneShot(280L, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                val v = context.getSystemService(Vibrator::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v?.vibrate(VibrationEffect.createOneShot(280L, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    v?.vibrate(280L)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -1033,6 +1677,166 @@ class ArCaptureController(
         _hudState.update { it.copy(mapSnapshot = snapshot) }
     }
 
+    private fun acquireSharpCandidate(
+        frame: Frame,
+        frameTsNs: Long,
+        elapsedRealtimeNs: Long,
+        rawArPose: com.google.ar.core.Pose,
+        cameraPose: PoseData,
+        cpuIntrinsics: CameraIntrinsicsData,
+        trackingName: String,
+        sharpnessThreshold: Double,
+        nowMs: Long,
+    ): PendingSharpFrame? {
+        return try {
+            frame.acquireCameraImage().use { cpuImg ->
+                val imgW = cpuImg.width
+                val imgH = cpuImg.height
+                val yPlane = cpuImg.planes[0]
+                val quality = ImageProcessing.computeSharpnessAndLuma(
+                    yBuffer = yPlane.buffer,
+                    width = imgW,
+                    height = imgH,
+                    rowStride = yPlane.rowStride,
+                    pixelStride = yPlane.pixelStride,
+                )
+                if (quality.meanLuma < 38.0 || quality.crushedLowFraction > 0.35) {
+                    lastTooDarkTimeMs = nowMs
+                }
+                if (quality.meanLuma > 218.0 || quality.clippedHighFraction > 0.20) {
+                    lastOverexposedTimeMs = nowMs
+                }
+
+                if (quality.laplacianVariance < sharpnessThreshold) {
+                    skippedBlurs++
+                    consecutiveBlurSkips++
+                    lastBlurRejectWallMs = nowMs
+                    if (consecutiveBlurSkips >= 3) {
+                        lastSlowDownTimeMs = nowMs
+                    }
+                    null
+                } else {
+                    consecutiveBlurSkips = 0
+                    val nv21 = ImageProcessing.yuv420888ToNv21(cpuImg)
+                    val scaledIntrinsics = cpuIntrinsics.scaledTo(imgW, imgH)
+
+                    var exposureNs: Long? = null
+                    var isoVal: Int? = null
+                    try {
+                        val metadata = frame.imageMetadata
+                        exposureNs = try {
+                            metadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME)
+                        } catch (_: MetadataNotFoundException) {
+                            null
+                        }
+                        isoVal = try {
+                            metadata.getInt(ImageMetadata.SENSOR_SENSITIVITY)
+                        } catch (_: MetadataNotFoundException) {
+                            null
+                        }
+                    } catch (_: Exception) {
+                    }
+                    // Fall back to Camera2 TotalCaptureResult telemetry in Shared Camera mode
+                    if (exposureNs == null && isUsingSharedCamera) {
+                        exposureNs = sharedCameraManager.latestExposureTimeNs
+                    }
+                    if (isoVal == null && isUsingSharedCamera) {
+                        isoVal = sharedCameraManager.latestIso
+                    }
+
+                    PendingSharpFrame(
+                        nv21 = nv21,
+                        width = imgW,
+                        height = imgH,
+                        timestampNs = frameTsNs,
+                        elapsedRealtimeNs = elapsedRealtimeNs,
+                        rawArPose = rawArPose,
+                        cameraPose = cameraPose,
+                        intrinsics = scaledIntrinsics,
+                        trackingName = trackingName,
+                        sharpness = quality.laplacianVariance,
+                        exposureTimeNs = exposureNs,
+                        iso = isoVal,
+                    )
+                }
+            }
+        } catch (_: NotYetAvailableException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun probeExposureOnly(frame: Frame, nowMs: Long) {
+        try {
+            frame.acquireCameraImage().use { cpuImg ->
+                val yPlane = cpuImg.planes[0]
+                val quality = ImageProcessing.computeSharpnessAndLuma(
+                    yBuffer = yPlane.buffer,
+                    width = cpuImg.width,
+                    height = cpuImg.height,
+                    rowStride = yPlane.rowStride,
+                    pixelStride = yPlane.pixelStride,
+                )
+                if (quality.meanLuma < 38.0 || quality.crushedLowFraction > 0.35) {
+                    lastTooDarkTimeMs = nowMs
+                }
+                if (quality.meanLuma > 218.0 || quality.clippedHighFraction > 0.20) {
+                    lastOverexposedTimeMs = nowMs
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun addPendingSharpCandidate(candidate: PendingSharpFrame) {
+        pendingSharpFrames.addLast(candidate)
+        while (pendingSharpFrames.size > MAX_PENDING_SHARP_CANDIDATES) {
+            pendingSharpFrames.removeFirst()
+        }
+    }
+
+    private fun selectClosestSharpCandidate(
+        targetTimestampNs: Long,
+        currentCandidate: PendingSharpFrame?,
+    ): PendingSharpFrame? {
+        var best: PendingSharpFrame? = currentCandidate
+        var bestDelta = if (currentCandidate != null) {
+            kotlin.math.abs(currentCandidate.timestampNs - targetTimestampNs)
+        } else {
+            Long.MAX_VALUE
+        }
+        for (cand in pendingSharpFrames) {
+            val delta = kotlin.math.abs(cand.timestampNs - targetTimestampNs)
+            if (delta < bestDelta) {
+                bestDelta = delta
+                best = cand
+            }
+        }
+        return best
+    }
+
+    private fun clearPendingCaptureWindow() {
+        photoDueSinceMs = 0L
+        lastCandidateSampleMs = 0L
+        pendingSharpFrames.clear()
+    }
+
+    private data class PendingSharpFrame(
+        val nv21: ByteArray,
+        val width: Int,
+        val height: Int,
+        val timestampNs: Long,
+        val elapsedRealtimeNs: Long,
+        val rawArPose: com.google.ar.core.Pose,
+        val cameraPose: PoseData,
+        val intrinsics: CameraIntrinsicsData,
+        val trackingName: String,
+        val sharpness: Double,
+        val exposureTimeNs: Long?,
+        val iso: Int?,
+    )
+
     private data class FinalizeSnapshot(
         val segDirs: SegmentDirs,
         val correctedFrames: List<CapturedFrameRecord>,
@@ -1042,9 +1846,25 @@ class ArCaptureController(
         val createdUtc: String,
         val imageWidth: Int,
         val imageHeight: Int,
+        val cameraMode: String,
+        val exposureLocked: Boolean,
+        val remeterEvents: List<RemeterEventRecord>,
+        val gpsPointCount: Int,
+        val headingSampleCount: Int,
+        val gpsPermissionGranted: Boolean,
+        val segmentStartClocks: ClockPair?,
+        val segmentEndClocks: ClockPair?,
     )
 
     companion object {
         private const val TRACKING_LOSS_SEGMENT_TIMEOUT_MS = 8_000L
+        private const val DEPTH_WAIT_WINDOW_MS = 500L
+        private const val CANDIDATE_SAMPLE_INTERVAL_MS = 75L
+        private const val MAX_PENDING_SHARP_CANDIDATES = 3
+        private const val PHOTO_GAP_WARNING_MS = 2_000L
+        private const val HARD_BLUR_FLOOR = 25.0
+        private const val SHARED_CAMERA_START_WATCHDOG_MS = 4_500L
+        private const val SHARED_CAMERA_TRACKING_WATCHDOG_MS = 6_000L
+        private const val SHARED_CAMERA_DEPTH_WATCHDOG_MS = 5_000L
     }
 }

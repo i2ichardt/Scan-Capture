@@ -82,6 +82,23 @@ fun ScanCaptureRoot(
         )
     }
 
+    var hasFineLocationPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var locationPromptAttempted by remember { mutableStateOf(false) }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        hasFineLocationPermission = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        viewModel.arController.onLocationPermissionChanged()
+    }
+
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -119,6 +136,20 @@ fun ScanCaptureRoot(
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // Request precise location permission once after camera permission is granted.
+    // Scanning continues normally if the user refuses.
+    LaunchedEffect(hasCameraPermission) {
+        if (hasCameraPermission && !hasFineLocationPermission && !locationPromptAttempted) {
+            locationPromptAttempted = true
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                )
+            )
         }
     }
 
@@ -213,6 +244,7 @@ fun ScanCaptureRoot(
                 SettingsScreen(
                     settings = settings,
                     isDepthSupported = hudState.isDepthSupported,
+                    cameraModeLabel = hudState.cameraModeLabel,
                     onChooseFolder = launchFolderPicker,
                     onResetFolder = { viewModel.resetSaveFolderToDefault() },
                     onUpdateGreenThresholds = { minPhotos, minDirs, maxDist ->
@@ -226,6 +258,9 @@ fun ScanCaptureRoot(
                     },
                     onUpdateOverlayMaxDistance = { rangeM ->
                         viewModel.updateOverlayMaxDistance(rangeM)
+                    },
+                    onUpdateLockExposureSharedCamera = { enabled ->
+                        viewModel.updateLockExposureSharedCamera(enabled)
                     },
                     onBack = { viewModel.navigateBack() },
                 )
