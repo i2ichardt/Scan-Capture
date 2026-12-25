@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Activity
 import android.opengl.GLSurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -108,6 +109,18 @@ fun CaptureHudScreen(
     val activity = context as? Activity
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    // Leaving the app with Back while a scan is recording would abandon it without the final
+    // poses and point cloud being written. Keep the user on the capture screen until Stop.
+    BackHandler(enabled = hudState.recordingState != RecordingState.IDLE) {
+        arController.showStatusToast(
+            if (hudState.recordingState == RecordingState.FINALIZING) {
+                "Still saving the scan…"
+            } else {
+                "Tap Stop to save the scan before leaving"
+            }
+        )
+    }
+
     // Auto-clear status toast after 3.2 seconds
     LaunchedEffect(hudState.statusToast) {
         if (hudState.statusToast != null) {
@@ -132,7 +145,7 @@ fun CaptureHudScreen(
                     voxelMap = arController.voxelMap,
                     onSurfaceTextureReady = { /* texture bound inside onDrawFrame */ },
                     onArFrameUpdate = { session, frame -> arController.onArFrame(session, frame) },
-                    getSession = { arController.getSession() },
+                    withSession = { block -> arController.withActiveSession(block) },
                     getSettings = { arController.currentSettings },
                     getOverlayMode = { arController.hudState.value.overlayMode },
                     getPins = { arController.getCurrentPins() },
@@ -930,6 +943,16 @@ private fun ArGatingCard(
                         color = TextSecondary,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // A camera/ARCore start error is often temporary (camera briefly held
+                        // by another app). Without a retry the only way out was restarting.
+                        if (arSupportStatus == ArCoreSupportStatus.ERROR) {
+                            Button(
+                                onClick = onRetryArCoreInstall,
+                                modifier = Modifier.testTag("retry_ar_button"),
+                            ) {
+                                Text(stringResource(R.string.action_retry))
+                            }
+                        }
                         Button(onClick = onOpenScans) {
                             Text(stringResource(R.string.browse_scans_offline))
                         }

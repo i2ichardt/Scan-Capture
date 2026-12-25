@@ -534,7 +534,7 @@ class SparseVoxelMap(
         val errors = ArrayList<Float>(128)
 
         synchronized(lock) {
-            if (voxels.size < 60) return DepthAgreementResult(0, 0, 0f)
+            if (voxels.size < MIN_VOXELS_FOR_DEPTH_AGREEMENT) return DepthAgreementResult(0, 0, 0f)
             var v = 0
             while (v < depthHeight) {
                 val rowOffset = v * depthWidth
@@ -609,13 +609,22 @@ class SparseVoxelMap(
     fun buildGlInstanceSnapshot(
         settings: ScanSettings,
         maxRenderedVoxels: Int = 180_000,
+        reuse: FloatArray? = null,
     ): Pair<FloatArray, Int> {
         synchronized(lock) {
             val total = voxels.size
-            if (total == 0) return FloatArray(0) to 0
+            if (total == 0) return (reuse ?: FloatArray(0)) to 0
             val step = if (total > maxRenderedVoxels) (total / maxRenderedVoxels) + 1 else 1
             val outCount = (total + step - 1) / step
-            val out = FloatArray(outCount * FLOATS_PER_INSTANCE)
+            val neededFloats = outCount * FLOATS_PER_INSTANCE
+            // Reuse the caller's scratch array when it is big enough (the renderer calls this
+            // several times a second, and a large map needs several MB per snapshot). Grow with
+            // 50% headroom so a steadily growing map does not reallocate on every call.
+            val out = if (reuse != null && reuse.size >= neededFloats) {
+                reuse
+            } else {
+                FloatArray(neededFloats + neededFloats / 2)
+            }
             var written = 0
             var idx = 0
             val minPhotos = settings.greenMinPhotos
@@ -667,7 +676,26 @@ class SparseVoxelMap(
         pathPoints: List<Pair<Float, Float>>,
         cameraPose: PoseData,
         pins: List<MapPin>,
+        reuseCellsFrom: TopDownMapSnapshot? = null,
     ): TopDownMapSnapshot {
+        val (fwdX, _, fwdZ) = cameraPose.forwardVector()
+        val fwdLen = sqrt(fwdX * fwdX + fwdZ * fwdZ)
+        val normFwdX = if (fwdLen > 1e-4f) fwdX / fwdLen else 0f
+        val normFwdZ = if (fwdLen > 1e-4f) fwdZ / fwdLen else -1f
+
+        // Cheap path: the caller knows the voxels have not changed (or were rebuilt very
+        // recently), so only the camera marker, path and pins are refreshed.
+        if (reuseCellsFrom != null) {
+            return reuseCellsFrom.copy(
+                pathPoints = pathPoints,
+                cameraX = cameraPose.tx,
+                cameraZ = cameraPose.tz,
+                cameraForwardX = normFwdX,
+                cameraForwardZ = normFwdZ,
+                pins = pins,
+            )
+        }
+
         val columnStats = HashMap<Long, IntArray>(4096) // [red, yellow, green]
         var totalRed = 0
         var totalYellow = 0
@@ -716,18 +744,13 @@ class SparseVoxelMap(
             )
         }
 
-        val (fx, _, fz) = cameraPose.forwardVector()
-        val fLen = sqrt(fx * fx + fz * fz)
-        val nfx = if (fLen > 1e-4f) fx / fLen else 0f
-        val nfz = if (fLen > 1e-4f) fz / fLen else -1f
-
         return TopDownMapSnapshot(
             cells = cells,
             pathPoints = pathPoints,
             cameraX = cameraPose.tx,
             cameraZ = cameraPose.tz,
-            cameraForwardX = nfx,
-            cameraForwardZ = nfz,
+            cameraForwardX = normFwdX,
+            cameraForwardZ = normFwdZ,
             pins = pins,
             redCount = totalRed,
             yellowCount = totalYellow,
@@ -754,6 +777,9 @@ class SparseVoxelMap(
 
     companion object {
         const val FLOATS_PER_INSTANCE = 10
+
+        /** Below this many voxels the map is too sparse to judge depth-vs-map agreement. */
+        const val MIN_VOXELS_FOR_DEPTH_AGREEMENT = 60
         const val STATUS_RED = 0.0f
         const val STATUS_YELLOW = 1.0f
         const val STATUS_GREEN = 2.0f

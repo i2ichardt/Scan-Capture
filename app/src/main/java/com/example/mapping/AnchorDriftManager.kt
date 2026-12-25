@@ -17,6 +17,9 @@ data class AnchorAttachment(
  * during a walk around a building or yard, final corrected camera poses are computed at Stop
  * while still preserving the original poses.
  */
+// Thread-safety: photos are attached on the GL thread while Stop (main thread) and segment
+// finalization (background thread) read and clear the anchors, so every method that touches
+// the anchor list is synchronized.
 class AnchorDriftManager(
     private val anchorSpacingMeters: Float = 2.0f,
     private val maxAnchorsPerSegment: Int = 60,
@@ -34,6 +37,7 @@ class AnchorDriftManager(
      * Attaches [originalCameraPose] to the nearest active ARCore anchor, or creates a new anchor
      * if the camera has moved more than [anchorSpacingMeters] from all existing anchors.
      */
+    @Synchronized
     fun attachToNearestOrCreate(
         session: Session,
         rawArPose: Pose,
@@ -90,19 +94,25 @@ class AnchorDriftManager(
      * Recomputes final corrected camera poses for all frames in the segment using each
      * anchor's latest refined pose from ARCore. Original poses remain untouched.
      */
+    @Synchronized
     fun computeCorrectedFrames(frames: List<CapturedFrameRecord>): List<CapturedFrameRecord> {
         val finalAnchorPoses = HashMap<Int, PoseData>(anchors.size)
         for (entry in anchors) {
-            if (entry.anchor.trackingState == TrackingState.TRACKING) {
-                val pose = PoseData.fromArCorePose(entry.anchor.pose)
-                if (pose.isFinite()) {
-                    finalAnchorPoses[entry.id] = pose
+            try {
+                if (entry.anchor.trackingState == TrackingState.TRACKING) {
+                    val pose = PoseData.fromArCorePose(entry.anchor.pose)
+                    if (pose.isFinite()) {
+                        finalAnchorPoses[entry.id] = pose
+                    }
                 }
+            } catch (_: Exception) {
+                // Anchor no longer usable (e.g. its session went away): keep original poses.
             }
         }
         return applyAnchorCorrections(frames, finalAnchorPoses)
     }
 
+    @Synchronized
     fun detachAll() {
         for (entry in anchors) {
             try {

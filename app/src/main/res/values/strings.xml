@@ -88,4 +88,5 @@
     <string name="gps_off">Off</string>
     <string name="gps_unavailable">N/A</string>
     <string name="gps_searching">Wait</string>
+    <string name="action_retry">Retry</string>
 </resources>

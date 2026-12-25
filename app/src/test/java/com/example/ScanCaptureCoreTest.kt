@@ -934,6 +934,106 @@ class ScanCaptureCoreTest {
     }
 
     @Test
+    fun transformPointMatchesQuaternionRotationWithoutAllocating() {
+        val half = Math.toRadians(37.0) / 2.0
+        // Rotation about a tilted axis plus translation
+        val axisLen = Math.sqrt(1.0 + 4.0 + 9.0)
+        val pose = PoseData(
+            tx = 1.5f, ty = -0.4f, tz = 2.25f,
+            qx = (sin(half) * 1.0 / axisLen).toFloat(),
+            qy = (sin(half) * 2.0 / axisLen).toFloat(),
+            qz = (sin(half) * 3.0 / axisLen).toFloat(),
+            qw = cos(half).toFloat(),
+        )
+        val out = FloatArray(3)
+        pose.transformPoint(0.3f, -1.2f, -2.5f, out)
+        val (rx, ry, rz) = PoseData.rotateVector(pose.qx, pose.qy, pose.qz, pose.qw, 0.3f, -1.2f, -2.5f)
+        assertEquals(rx + pose.tx, out[0], 1e-5f)
+        assertEquals(ry + pose.ty, out[1], 1e-5f)
+        assertEquals(rz + pose.tz, out[2], 1e-5f)
+
+        // Must agree with the exported 4x4 matrix as well
+        val m = pose.toRowMajorMatrix4x4()
+        val mx = m[0][0] * 0.3 + m[0][1] * -1.2 + m[0][2] * -2.5 + m[0][3]
+        assertEquals(mx.toFloat(), out[0], 1e-4f)
+    }
+
+    @Test
+    fun poseHistoryReturnsCurrentPoseForDepthStampedWithCurrentFrame() {
+        // Regression: the frame's own pose must be recorded before the depth lookup, otherwise
+        // depth stamped with the current frame time gets the previous frame's pose.
+        val history = PoseHistoryBuffer(maxEntries = 8)
+        val prev = PoseData(0f, 0f, 0f, 0f, 0f, 0f, 1f)
+        val current = PoseData(0.04f, 0f, 0f, 0f, 0f, 0f, 1f)
+        history.record(1_000_000_000L, prev)
+        history.record(1_033_000_000L, current)
+        val looked = history.tryInterpolateAt(1_033_000_000L)
+        assertEquals(current.tx, looked!!.tx, 1e-6f)
+    }
+
+    @Test
+    fun transformsFlushBacksOffOnLongScans() {
+        val flushed = (1..200).filter { com.example.capture.CaptureWriterPipeline.shouldFlushTransforms(it) }
+        assertTrue("First photo must be flushed", 1 in flushed)
+        assertTrue(listOf(5, 10, 50).all { it in flushed })
+        assertFalse("After 50 photos, only every 25th is flushed", 55 in flushed)
+        assertTrue(listOf(75, 100, 200).all { it in flushed })
+        assertEquals(17, flushed.size)
+    }
+
+    @Test
+    fun topDownSnapshotReusesCellsAndInstanceSnapshotReusesScratchArray() {
+        val map = SparseVoxelMap()
+        val settings = ScanSettings()
+        val cam = PoseData(0f, 0f, 0f, 0f, 0f, 0f, 1f)
+        for (i in 0 until 40) {
+            map.observeWorldPoint(i * 0.1f + 0.05f, 0.05f, -2.05f, cam, savedPhotoNumber = 1)
+        }
+        val full = map.buildTopDownSnapshot(settings, emptyList(), cam, emptyList())
+        assertEquals(40, full.cells.size)
+
+        val moved = PoseData(1f, 0f, 3f, 0f, 0f, 0f, 1f)
+        val path = listOf(0f to 0f, 1f to 3f)
+        val reused = map.buildTopDownSnapshot(settings, path, moved, emptyList(), reuseCellsFrom = full)
+        assertTrue("Cells must be reused, not rebuilt", reused.cells === full.cells)
+        assertEquals(full.redCount, reused.redCount)
+        assertEquals(1f, reused.cameraX, 1e-6f)
+        assertEquals(3f, reused.cameraZ, 1e-6f)
+        assertEquals(path, reused.pathPoints)
+
+        val (first, count) = map.buildGlInstanceSnapshot(settings)
+        assertEquals(40, count)
+        assertTrue(first.size >= 40 * SparseVoxelMap.FLOATS_PER_INSTANCE)
+        val (second, count2) = map.buildGlInstanceSnapshot(settings, reuse = first)
+        assertTrue("Scratch array big enough must be reused", second === first)
+        assertEquals(40, count2)
+
+        // Empty map keeps returning the scratch array with a zero count
+        map.clear()
+        val (third, count3) = map.buildGlInstanceSnapshot(settings, reuse = first)
+        assertTrue(third === first)
+        assertEquals(0, count3)
+    }
+
+    @Test
+    fun jumpWithNothingToCompareAgainstRecoversByPoseInsteadOfBlockingForever() {
+        // Regression: right after Start (empty map) the controller reports depth as not
+        // comparable, so a flagged jump clears once the pose is calm near the last good pose.
+        val detector = TrackingJumpDetector()
+        val p0 = PoseData(0f, 0f, 0f, 0f, 0f, 0f, 1f)
+        val pJump = PoseData(1.2f, 0f, 0f, 0f, 0f, 0f, 1f)
+        val pBack = PoseData(0.1f, 0f, 0f, 0f, 0f, 0f, 1f)
+        detector.evaluate(p0, 1_000_000_000L, nowMs = 1000L, depthAgreement = null, depthAvailable = false)
+        val jump = detector.evaluate(pJump, 1_050_000_000L, nowMs = 1050L, depthAgreement = null, depthAvailable = false)
+        assertTrue(jump.isJumpActive)
+        // ARCore snaps back; allow one settling frame, then two calm frames near the good pose
+        detector.evaluate(pBack, 1_100_000_000L, nowMs = 1100L, depthAgreement = null, depthAvailable = false)
+        detector.evaluate(pBack, 1_150_000_000L, nowMs = 1150L, depthAgreement = null, depthAvailable = false)
+        val recovered = detector.evaluate(pBack, 1_200_000_000L, nowMs = 1200L, depthAgreement = null, depthAvailable = false)
+        assertFalse("Must recover without depth-vs-map agreement", recovered.isJumpActive)
+    }
+
+    @Test
     fun locationLoggerLifecycleAndMalformedHeadingAreCrashSafe() {
         val shortRec = com.example.capture.LocationHeadingLogger.extractHeadingRecord(
             eventTimestampNs = 1L,
