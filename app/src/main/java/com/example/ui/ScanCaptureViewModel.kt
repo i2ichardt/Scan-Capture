@@ -223,6 +223,12 @@ class ScanCaptureViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun updateOverlayMaxDistance(maxDistanceMeters: Float) {
+        viewModelScope.launch {
+            settingsRepo.updateOverlayMaxDistance(maxDistanceMeters)
+        }
+    }
+
     private fun formatSafTreeLabel(uri: Uri): String {
         val decoded = Uri.decode(uri.lastPathSegment ?: uri.toString())
         val afterColon = decoded.substringAfter(':', decoded)

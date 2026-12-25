@@ -302,4 +302,89 @@ class ScanCaptureCoreTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun liveDepthOcclusionUsesMaxOf30CmOr10Percent() {
+        // At 2.0 m real surface: tolerance = max(0.30, 0.20) = 0.30 m
+        assertFalse(SparseVoxelMap.isOccludedByLiveDepth(dotDepthMeters = 2.25f, realDepthMeters = 2.0f))
+        assertTrue(SparseVoxelMap.isOccludedByLiveDepth(dotDepthMeters = 2.35f, realDepthMeters = 2.0f))
+
+        // At 5.0 m real surface: tolerance = max(0.30, 0.50) = 0.50 m
+        assertFalse(SparseVoxelMap.isOccludedByLiveDepth(dotDepthMeters = 5.45f, realDepthMeters = 5.0f))
+        assertTrue(SparseVoxelMap.isOccludedByLiveDepth(dotDepthMeters = 5.55f, realDepthMeters = 5.0f))
+
+        // Missing live depth (0 mm) must not cull by live depth
+        assertFalse(SparseVoxelMap.isOccludedByLiveDepth(dotDepthMeters = 4.0f, realDepthMeters = 0.0f))
+    }
+
+    @Test
+    fun backfaceCullingHidesOppositeWallSideButKeepsTopDownMapAndManyDirectionVoxels() {
+        val map = SparseVoxelMap(voxelSizeMeters = 0.10f)
+        val settings = ScanSettings()
+
+        // 1. Scan a front wall at (0.05, 1.05, 0.05) from the +Z side (z = +3.0 m)
+        val wx = 0.05f
+        val wy = 1.05f
+        val wz = 0.05f
+        map.observeWorldPoint(wx, wy, wz, PoseData(0f, 1f, 3f, 0f, 0f, 0f, 1f), savedPhotoNumber = 1)
+        map.observeWorldPoint(wx, wy, wz, PoseData(0.3f, 1f, 3f, 0f, 0f, 0f, 1f), savedPhotoNumber = 2)
+
+        val dir = map.getOverlayDirectionAt(wx, wy, wz)!!
+        // Viewing from the same (+Z) side: NOT culled
+        assertFalse(
+            SparseVoxelMap.isCulledByViewAngle(dir[0], dir[1], dir[2], 0f, 0f, 3f)
+        )
+        // Viewing from the opposite (-Z) side (180° > 100°): CULLED
+        assertTrue(
+            SparseVoxelMap.isCulledByViewAngle(dir[0], dir[1], dir[2], 0f, 0f, -3f)
+        )
+        // Viewing from 115° away: CULLED
+        val rad115 = Math.toRadians(115.0)
+        assertTrue(
+            SparseVoxelMap.isCulledByViewAngle(
+                dir[0], dir[1], dir[2],
+                sin(rad115).toFloat(), 0f, cos(rad115).toFloat(),
+            )
+        )
+
+        // Hidden dots MUST still remain in the map, top-down map, and PLY export!
+        val topDown = map.buildTopDownSnapshot(
+            settings = settings,
+            pathPoints = emptyList(),
+            cameraPose = PoseData(0f, 1f, -3f, 0f, 0f, 0f, 1f),
+            pins = emptyList(),
+        )
+        assertEquals(1, topDown.cells.size)
+        assertEquals(1, map.exportPlyVertices().size)
+
+        // 2. Voxel photographed from many directions (5+ distinct directions >= 10° apart) skips rule
+        val px = 2.05f
+        val py = 1.05f
+        val pz = 0.05f
+        for (i in 0 until 6) {
+            val angle = Math.toRadians(i * 60.0)
+            val camPose = PoseData(
+                tx = px + (2.0 * cos(angle)).toFloat(),
+                ty = py,
+                tz = pz + (2.0 * sin(angle)).toFloat(),
+                qx = 0f, qy = 0f, qz = 0f, qw = 1f,
+            )
+            map.observeWorldPoint(px, py, pz, camPose, savedPhotoNumber = 10 + i)
+        }
+        val multiDir = map.getOverlayDirectionAt(px, py, pz)!!
+        assertEquals(0f, multiDir[0], 1e-5f)
+        assertEquals(0f, multiDir[1], 1e-5f)
+        assertEquals(0f, multiDir[2], 1e-5f)
+        assertFalse(
+            SparseVoxelMap.isCulledByViewAngle(multiDir[0], multiDir[1], multiDir[2], 0f, 0f, -3f)
+        )
+    }
+
+    @Test
+    fun overlayModeCyclesThroughAllThreeStates() {
+        assertEquals(com.example.ar.OverlayMode.NEEDS_WORK, com.example.ar.OverlayMode.VISIBLE_ONLY.next())
+        assertEquals(com.example.ar.OverlayMode.OFF, com.example.ar.OverlayMode.NEEDS_WORK.next())
+        assertEquals(com.example.ar.OverlayMode.VISIBLE_ONLY, com.example.ar.OverlayMode.OFF.next())
+    }
 }
+

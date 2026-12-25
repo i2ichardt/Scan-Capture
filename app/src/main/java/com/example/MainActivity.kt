@@ -224,6 +224,9 @@ fun ScanCaptureRoot(
                     onUpdateDepthSettings = { conf, maxD ->
                         viewModel.updateDepthSettings(conf, maxD)
                     },
+                    onUpdateOverlayMaxDistance = { rangeM ->
+                        viewModel.updateOverlayMaxDistance(rangeM)
+                    },
                     onBack = { viewModel.navigateBack() },
                 )
             }

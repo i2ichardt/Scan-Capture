@@ -56,6 +56,19 @@ enum class ArCoreSupportStatus {
     ERROR,
 }
 
+enum class OverlayMode(val label: String) {
+    VISIBLE_ONLY("Visible only"),
+    NEEDS_WORK("Needs work"),
+    OFF("Off"),
+    ;
+
+    fun next(): OverlayMode = when (this) {
+        VISIBLE_ONLY -> NEEDS_WORK
+        NEEDS_WORK -> OFF
+        OFF -> VISIBLE_ONLY
+    }
+}
+
 data class CaptureHudState(
     val arSupportStatus: ArCoreSupportStatus = ArCoreSupportStatus.CHECKING,
     val arErrorMessage: String? = null,
@@ -72,7 +85,7 @@ data class CaptureHudState(
     val skippedBlurCount: Int = 0,
     val elapsedMs: Long = 0L,
     val freeStorageBytes: Long = 0L,
-    val showOverlay: Boolean = true,
+    val overlayMode: OverlayMode = OverlayMode.VISIBLE_ONLY,
     val activeWarnings: List<String> = emptyList(),
     val showNewSegmentPrompt: Boolean = false,
     val statusToast: String? = null,
@@ -315,8 +328,8 @@ class ArCaptureController(
         writerPipeline.close()
     }
 
-    fun toggleOverlay() {
-        _hudState.update { it.copy(showOverlay = !it.showOverlay) }
+    fun cycleOverlayMode() {
+        _hudState.update { it.copy(overlayMode = it.overlayMode.next()) }
     }
 
     fun clearStatusToast() {

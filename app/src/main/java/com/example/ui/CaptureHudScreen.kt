@@ -68,6 +68,7 @@ import com.example.ar.ArCaptureController
 import com.example.ar.ArCoreGlRenderer
 import com.example.ar.ArCoreSupportStatus
 import com.example.ar.CaptureHudState
+import com.example.ar.OverlayMode
 import com.example.ar.RecordingState
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonAlert
@@ -124,14 +125,14 @@ fun CaptureHudScreen(
                     onArFrameUpdate = { session, frame -> arController.onArFrame(session, frame) },
                     getSession = { arController.getSession() },
                     getSettings = { arController.currentSettings },
-                    getShowOverlay = { arController.hudState.value.showOverlay },
+                    getOverlayMode = { arController.hudState.value.overlayMode },
                     getPins = { arController.getCurrentPins() },
                 )
             }
             val glSurfaceView = remember(context) {
                 GLSurfaceView(context).apply {
                     preserveEGLContextOnPause = true
-                    setEGLContextClientVersion(2)
+                    setEGLContextClientVersion(3)
                     setEGLConfigChooser(8, 8, 8, 8, 16, 0)
                     setRenderer(renderer)
                     renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
@@ -199,7 +200,7 @@ fun CaptureHudScreen(
             TopTelemetryBar(
                 hudState = hudState,
                 isVerifying = isVerifying,
-                onToggleOverlay = { arController.toggleOverlay() },
+                onCycleOverlayMode = { arController.cycleOverlayMode() },
                 onCheckLastScan = onCheckLastScan,
                 onOpenScans = onOpenScans,
                 onOpenSettings = onOpenSettings,
@@ -313,7 +314,7 @@ fun CaptureHudScreen(
 private fun TopTelemetryBar(
     hudState: CaptureHudState,
     isVerifying: Boolean,
-    onToggleOverlay: () -> Unit,
+    onCycleOverlayMode: () -> Unit,
     onCheckLastScan: () -> Unit,
     onOpenScans: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -374,20 +375,48 @@ private fun TopTelemetryBar(
                 TelemetryMetric(label = "FREE", value = formatBytes(hudState.freeStorageBytes))
             }
 
-            // Right: Overlay toggle, Check Last Scan, Scans, Settings (all 48dp+ touch targets)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = onToggleOverlay,
-                    modifier = Modifier.testTag("toggle_overlay_button"),
+            // Right: 3-Mode Overlay Button, Check Last Scan, Scans, Settings (all 48dp+ touch targets)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val (modeText, modeColor, modeIcon) = when (hudState.overlayMode) {
+                    OverlayMode.VISIBLE_ONLY -> Triple(
+                        stringResource(R.string.overlay_mode_visible_only),
+                        SurveyCyan,
+                        Icons.Default.Layers,
+                    )
+                    OverlayMode.NEEDS_WORK -> Triple(
+                        stringResource(R.string.overlay_mode_needs_work),
+                        AmberGold,
+                        Icons.Default.Layers,
+                    )
+                    OverlayMode.OFF -> Triple(
+                        stringResource(R.string.overlay_mode_off),
+                        TextSecondary,
+                        Icons.Default.LayersClear,
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onCycleOverlayMode,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = modeColor.copy(alpha = 0.16f),
+                        contentColor = modeColor,
+                    ),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("overlay_mode_button"),
                 ) {
                     Icon(
-                        imageVector = if (hudState.showOverlay) Icons.Default.Layers else Icons.Default.LayersClear,
-                        contentDescription = if (hudState.showOverlay) {
-                            stringResource(R.string.action_hide_overlay)
-                        } else {
-                            stringResource(R.string.action_show_overlay)
-                        },
-                        tint = if (hudState.showOverlay) SurveyCyan else TextSecondary,
+                        imageVector = modeIcon,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = modeText,
+                        style = MaterialTheme.typography.labelLarge,
                     )
                 }
                 IconButton(

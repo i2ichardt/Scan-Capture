@@ -7,7 +7,7 @@ import com.example.export.CameraIntrinsicsData
 import com.example.export.PlyVertex
 import java.nio.FloatBuffer
 import kotlin.math.floor
-import kotlin.math.min
+import kotlin.math.max
 import kotlin.math.sqrt
 
 enum class CoverageStatus {
@@ -48,8 +48,12 @@ data class TopDownMapSnapshot(
  * Tracks per voxel:
  * - number of saved photos that observed it
  * - number of distinct viewing directions (>= 10 degrees apart)
+ * - average direction from which it was photographed/seen (for live overlay backface culling)
  * - closest observation distance in meters
  * - averaged RGB color from the live camera image (for points.ply)
+ *
+ * Hidden voxels are NEVER removed from the map; visibility rules apply strictly to how the
+ * live 3D overlay is drawn, while the top-down map and points.ply keep everything from all sides.
  */
 class SparseVoxelMap(
     val voxelSizeMeters: Float = 0.10f,
@@ -70,6 +74,19 @@ class SparseVoxelMap(
         var closestDistanceMeters: Float = Float.POSITIVE_INFINITY
         var dirCount: Int = 0
         val dirs = FloatArray(MAX_TRACKED_DIRECTIONS * 3)
+
+        // Running average direction from voxel toward camera when photographed
+        var photoDirSumX: Float = 0f
+        var photoDirSumY: Float = 0f
+        var photoDirSumZ: Float = 0f
+        var photoDirSamples: Int = 0
+
+        // Fallback average direction from live depth before any saved photo hits this voxel
+        var liveDirSumX: Float = 0f
+        var liveDirSumY: Float = 0f
+        var liveDirSumZ: Float = 0f
+        var liveDirSamples: Int = 0
+
         var rSum: Long = 0
         var gSum: Long = 0
         var bSum: Long = 0
@@ -81,6 +98,15 @@ class SparseVoxelMap(
                 gSum += (rgb ushr 8) and 0xFF
                 bSum += rgb and 0xFF
                 colorCount++
+            }
+        }
+
+        fun addLiveDirection(vx: Float, vy: Float, vz: Float) {
+            if (liveDirSamples < 64) {
+                liveDirSumX += vx
+                liveDirSumY += vy
+                liveDirSumZ += vz
+                liveDirSamples++
             }
         }
 
@@ -97,6 +123,10 @@ class SparseVoxelMap(
             if (photoNumber != lastPhotoNumber) {
                 savedPhotoCount++
                 lastPhotoNumber = photoNumber
+                photoDirSumX += vx
+                photoDirSumY += vy
+                photoDirSumZ += vz
+                photoDirSamples++
             }
             // Check viewing direction separation (>= 10 degrees => dot <= cos(10 deg))
             if (dirCount < MAX_TRACKED_DIRECTIONS) {
@@ -117,6 +147,58 @@ class SparseVoxelMap(
                     dirCount++
                 }
             }
+        }
+
+        /**
+         * Computes the average unit direction this voxel was photographed (or seen) from.
+         * Writes (0, 0, 0) when photographed from many directions so the GPU shader skips
+         * the >100-degree backface culling rule for omnidirectional objects (e.g. posts/corners).
+         */
+        fun writeOverlayDirection(out: FloatArray, offset: Int) {
+            if (dirCount >= MANY_DIRECTIONS_SKIP_CULL) {
+                out[offset] = 0f
+                out[offset + 1] = 0f
+                out[offset + 2] = 0f
+                return
+            }
+
+            val sx: Float
+            val sy: Float
+            val sz: Float
+            val count: Int
+            if (photoDirSamples > 0) {
+                sx = photoDirSumX
+                sy = photoDirSumY
+                sz = photoDirSumZ
+                count = photoDirSamples
+            } else {
+                sx = liveDirSumX
+                sy = liveDirSumY
+                sz = liveDirSumZ
+                count = liveDirSamples
+            }
+
+            if (count <= 0) {
+                out[offset] = 0f
+                out[offset + 1] = 0f
+                out[offset + 2] = 0f
+                return
+            }
+
+            val len = sqrt(sx * sx + sy * sy + sz * sz)
+            val meanResultantLength = len / count.toFloat()
+            // If directions span very wide opposing angles, skip backface culling too
+            if (len < 1e-4f || (count >= 3 && meanResultantLength < WIDE_SPREAD_RESULTANT_THRESHOLD)) {
+                out[offset] = 0f
+                out[offset + 1] = 0f
+                out[offset + 2] = 0f
+                return
+            }
+
+            val invLen = 1f / len
+            out[offset] = sx * invLen
+            out[offset + 1] = sy * invLen
+            out[offset + 2] = sz * invLen
         }
 
         fun status(minPhotos: Int, minDirections: Int, maxDistanceMeters: Float): CoverageStatus {
@@ -147,11 +229,6 @@ class SparseVoxelMap(
 
     /**
      * Integrates a NEW Raw Depth frame + Confidence map into the sparse 10 cm voxel grid.
-     * - Ignores depth == 0, depth > maxDepthMeters, and confidence < minConfidence.
-     * - If [savedPhotoNumber] is non-null, counts this frame as a saved-photo observation
-     *   (incrementing savedPhotoCount, checking 10-degree direction separation, updating closest distance).
-     * - If [savedPhotoNumber] is null (live preview only), adds newly seen surfaces as RED so the user
-     *   immediately sees live geometry without faking saved-photo coverage.
      */
     fun integrateRawDepth(
         depthMm: ShortArray,
@@ -192,7 +269,6 @@ class SparseVoxelMap(
                         val dMm = depthMm[idx].toInt() and 0xFFFF
                         if (dMm in 150..maxDepthMm) {
                             val zMeters = dMm * 0.001f
-                            // OpenGL camera coordinates: +X right, +Y up, looking down -Z
                             val camX = (u - cx) * zMeters / fx
                             val camY = -(v - cy) * zMeters / fy
                             val camZ = -zMeters
@@ -231,20 +307,25 @@ class SparseVoxelMap(
                                     )
                                     cell.addColor(rgb)
                                 }
-                                if (savedPhotoNumber != null) {
-                                    val dx = cameraPose.tx - cell.cx
-                                    val dy = cameraPose.ty - cell.cy
-                                    val dz = cameraPose.tz - cell.cz
-                                    val dist = sqrt(dx * dx + dy * dy + dz * dz)
-                                    if (dist > 0.05f) {
-                                        val invDist = 1f / dist
+                                val dx = cameraPose.tx - cell.cx
+                                val dy = cameraPose.ty - cell.cy
+                                val dz = cameraPose.tz - cell.cz
+                                val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                                if (dist > 0.05f) {
+                                    val invDist = 1f / dist
+                                    val vx = dx * invDist
+                                    val vy = dy * invDist
+                                    val vz = dz * invDist
+                                    if (savedPhotoNumber != null) {
                                         cell.addSavedObservation(
                                             photoNumber = savedPhotoNumber,
-                                            vx = dx * invDist,
-                                            vy = dy * invDist,
-                                            vz = dz * invDist,
+                                            vx = vx,
+                                            vy = vy,
+                                            vz = vz,
                                             distMeters = dist,
                                         )
+                                    } else {
+                                        cell.addLiveDirection(vx, vy, vz)
                                     }
                                 }
                             }
@@ -312,15 +393,20 @@ class SparseVoxelMap(
                     if (cell.colorCount == 0) {
                         cell.addColor(0xD0D8E0)
                     }
+                    val invDist = 1f / dist
+                    val vx = dx * invDist
+                    val vy = dy * invDist
+                    val vz = dz * invDist
                     if (savedPhotoNumber != null) {
-                        val invDist = 1f / dist
                         cell.addSavedObservation(
                             photoNumber = savedPhotoNumber,
-                            vx = dx * invDist,
-                            vy = dy * invDist,
-                            vz = dz * invDist,
+                            vx = vx,
+                            vy = vy,
+                            vz = vz,
                             distMeters = dist,
                         )
+                    } else {
+                        cell.addLiveDirection(vx, vy, vz)
                     }
                 }
             }
@@ -361,20 +447,25 @@ class SparseVoxelMap(
             }
             if (cell != null) {
                 cell.addColor(rgb)
-                if (savedPhotoNumber != null) {
-                    val dx = cameraPose.tx - cell.cx
-                    val dy = cameraPose.ty - cell.cy
-                    val dz = cameraPose.tz - cell.cz
-                    val dist = sqrt(dx * dx + dy * dy + dz * dz)
-                    if (dist > 0.01f) {
-                        val invDist = 1f / dist
+                val dx = cameraPose.tx - cell.cx
+                val dy = cameraPose.ty - cell.cy
+                val dz = cameraPose.tz - cell.cz
+                val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                if (dist > 0.01f) {
+                    val invDist = 1f / dist
+                    val vx = dx * invDist
+                    val vy = dy * invDist
+                    val vz = dz * invDist
+                    if (savedPhotoNumber != null) {
                         cell.addSavedObservation(
                             photoNumber = savedPhotoNumber,
-                            vx = dx * invDist,
-                            vy = dy * invDist,
-                            vz = dz * invDist,
+                            vx = vx,
+                            vy = vy,
+                            vz = vz,
                             distMeters = dist,
                         )
+                    } else {
+                        cell.addLiveDirection(vx, vy, vz)
                     }
                 }
                 version++
@@ -396,19 +487,36 @@ class SparseVoxelMap(
     }
 
     /**
-     * Builds an interleaved FloatArray [x, y, z, r, g, b, a, ...] for the OpenGL 3D live overlay.
-     * Subsamples cleanly only if voxel count exceeds [maxRenderedPoints] so rendering stays 60fps.
+     * Returns the stored overlay average direction (or (0,0,0) when omnidirectional) for testing.
      */
-    fun buildGlVertexSnapshot(
+    fun getOverlayDirectionAt(wx: Float, wy: Float, wz: Float): FloatArray? {
+        val ix = floor(wx * invVoxelSize).toInt()
+        val iy = floor(wy * invVoxelSize).toInt()
+        val iz = floor(wz * invVoxelSize).toInt()
+        synchronized(lock) {
+            val cell = voxels[packKey(ix, iy, iz)] ?: return null
+            val out = FloatArray(3)
+            cell.writeOverlayDirection(out, 0)
+            return out
+        }
+    }
+
+    /**
+     * Builds an interleaved FloatArray for GPU instanced rendering (10 floats per voxel):
+     * [cx, cy, cz, avgDirX, avgDirY, avgDirZ, r, g, b, statusFlag]
+     * where statusFlag is 0.0=RED, 1.0=YELLOW, 2.0=GREEN.
+     * avgDir=(0,0,0) tells the shader to skip >100° backface culling (many-direction voxel).
+     */
+    fun buildGlInstanceSnapshot(
         settings: ScanSettings,
-        maxRenderedPoints: Int = 80_000,
+        maxRenderedVoxels: Int = 180_000,
     ): Pair<FloatArray, Int> {
         synchronized(lock) {
             val total = voxels.size
             if (total == 0) return FloatArray(0) to 0
-            val step = if (total > maxRenderedPoints) (total / maxRenderedPoints) + 1 else 1
+            val step = if (total > maxRenderedVoxels) (total / maxRenderedVoxels) + 1 else 1
             val outCount = (total + step - 1) / step
-            val out = FloatArray(outCount * 7)
+            val out = FloatArray(outCount * FLOATS_PER_INSTANCE)
             var written = 0
             var idx = 0
             val minPhotos = settings.greenMinPhotos
@@ -417,28 +525,29 @@ class SparseVoxelMap(
 
             for (cell in voxels.values) {
                 if (idx % step == 0 && written < outCount) {
-                    val base = written * 7
+                    val base = written * FLOATS_PER_INSTANCE
                     out[base] = cell.cx
                     out[base + 1] = cell.cy
                     out[base + 2] = cell.cz
+                    cell.writeOverlayDirection(out, base + 3)
                     when (cell.status(minPhotos, minDirs, maxDist)) {
                         CoverageStatus.RED -> {
-                            out[base + 3] = 1.00f
-                            out[base + 4] = 0.23f
-                            out[base + 5] = 0.19f
-                            out[base + 6] = 0.65f
+                            out[base + 6] = 1.00f
+                            out[base + 7] = 0.23f
+                            out[base + 8] = 0.19f
+                            out[base + 9] = STATUS_RED
                         }
                         CoverageStatus.YELLOW -> {
-                            out[base + 3] = 1.00f
-                            out[base + 4] = 0.80f
-                            out[base + 5] = 0.00f
-                            out[base + 6] = 0.65f
+                            out[base + 6] = 1.00f
+                            out[base + 7] = 0.80f
+                            out[base + 8] = 0.00f
+                            out[base + 9] = STATUS_YELLOW
                         }
                         CoverageStatus.GREEN -> {
-                            out[base + 3] = 0.19f
-                            out[base + 4] = 0.82f
-                            out[base + 5] = 0.35f
-                            out[base + 6] = 0.52f
+                            out[base + 6] = 0.19f
+                            out[base + 7] = 0.82f
+                            out[base + 8] = 0.35f
+                            out[base + 9] = STATUS_GREEN
                         }
                     }
                     written++
@@ -450,8 +559,9 @@ class SparseVoxelMap(
     }
 
     /**
-     * Projects the 3D sparse voxel grid onto the top-down horizontal X-Z plane for the corner
-     * radar minimap and full-screen pinch-zoom map. Unscanned areas are omitted (blank).
+     * Projects ALL observed surface voxels from all sides onto the top-down horizontal X-Z plane
+     * for the corner radar minimap and full-screen pinch-zoom map.
+     * Unscanned areas stay blank. Never affected by live overlay occlusion or mode.
      */
     fun buildTopDownSnapshot(
         settings: ScanSettings,
@@ -544,10 +654,53 @@ class SparseVoxelMap(
     }
 
     companion object {
+        const val FLOATS_PER_INSTANCE = 10
+        const val STATUS_RED = 0.0f
+        const val STATUS_YELLOW = 1.0f
+        const val STATUS_GREEN = 2.0f
+
+        // cos(100 deg) ≈ -0.17364818; dot < COS_100_DEGREES means angle > 100 degrees
+        const val COS_100_DEGREES = -0.17364818f
+
+        // Skip backface culling once photographed from >= 5 distinct directions (>=10° apart)
+        const val MANY_DIRECTIONS_SKIP_CULL = 5
+        private const val WIDE_SPREAD_RESULTANT_THRESHOLD = 0.45f
+
         private const val MAX_TRACKED_DIRECTIONS = 12
         private const val COS_10_DEGREES = 0.98480775f // cos(10 deg)
         private const val COORD_BIAS = 1_048_576L
         private const val COORD_MASK = 0x1FFFFFL
+
+        /**
+         * Mirrors the exact GPU fragment shader depth occlusion test:
+         * Hide if dot is farther than the real surface by more than 30 cm or 10% of distance,
+         * whichever is larger. Returns false when live depth is missing (<= 0.05 m).
+         */
+        fun isOccludedByLiveDepth(dotDepthMeters: Float, realDepthMeters: Float): Boolean {
+            if (realDepthMeters <= 0.05f) return false
+            val tolerance = max(0.30f, 0.10f * realDepthMeters)
+            return (dotDepthMeters - realDepthMeters) > tolerance
+        }
+
+        /**
+         * Mirrors the exact GPU vertex shader >100° backface culling rule.
+         * Returns false when avgDir is (0,0,0) (photographed from many directions).
+         */
+        fun isCulledByViewAngle(
+            avgDirX: Float,
+            avgDirY: Float,
+            avgDirZ: Float,
+            toCamX: Float,
+            toCamY: Float,
+            toCamZ: Float,
+        ): Boolean {
+            val dirLenSq = avgDirX * avgDirX + avgDirY * avgDirY + avgDirZ * avgDirZ
+            if (dirLenSq < 0.25f) return false // Many directions -> skip rule
+            val camLen = sqrt(toCamX * toCamX + toCamY * toCamY + toCamZ * toCamZ)
+            if (camLen < 1e-5f) return false
+            val dot = (avgDirX * toCamX + avgDirY * toCamY + avgDirZ * toCamZ) / camLen
+            return dot < COS_100_DEGREES
+        }
 
         fun packKey(ix: Int, iy: Int, iz: Int): Long {
             val bx = (ix.toLong() + COORD_BIAS) and COORD_MASK

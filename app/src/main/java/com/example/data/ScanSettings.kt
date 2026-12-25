@@ -25,6 +25,7 @@ data class ScanSettings(
     val minSharpnessThreshold: Double = 60.0,
     val minDepthConfidence: Int = 128,
     val maxDepthMeters: Float = 6.0f,
+    val overlayMaxDistanceMeters: Float = 8.0f,
     val saveFolderUri: String? = null,
     val saveFolderLabel: String = "Documents/ScanCapture",
     val cameraCpuResolution: String = "Detecting…",
@@ -41,6 +42,7 @@ class SettingsRepository(private val context: Context) {
         val MIN_SHARPNESS = doublePreferencesKey("min_sharpness")
         val MIN_DEPTH_CONF = intPreferencesKey("min_depth_confidence")
         val MAX_DEPTH = floatPreferencesKey("max_depth_m")
+        val OVERLAY_MAX_DIST = floatPreferencesKey("overlay_max_distance_m")
         val SAVE_FOLDER_URI = stringPreferencesKey("save_folder_uri")
         val SAVE_FOLDER_LABEL = stringPreferencesKey("save_folder_label")
         val CAMERA_CPU_RES = stringPreferencesKey("camera_cpu_resolution")
@@ -56,6 +58,7 @@ class SettingsRepository(private val context: Context) {
             minSharpnessThreshold = prefs[Keys.MIN_SHARPNESS] ?: 60.0,
             minDepthConfidence = prefs[Keys.MIN_DEPTH_CONF] ?: 128,
             maxDepthMeters = prefs[Keys.MAX_DEPTH] ?: 6.0f,
+            overlayMaxDistanceMeters = (prefs[Keys.OVERLAY_MAX_DIST] ?: 8.0f).coerceIn(3.0f, 15.0f),
             saveFolderUri = prefs[Keys.SAVE_FOLDER_URI],
             saveFolderLabel = prefs[Keys.SAVE_FOLDER_LABEL] ?: "Documents/ScanCapture",
             cameraCpuResolution = prefs[Keys.CAMERA_CPU_RES] ?: "Detecting…",
@@ -86,6 +89,12 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.MIN_DEPTH_CONF] = minConfidence.coerceIn(0, 255)
             prefs[Keys.MAX_DEPTH] = maxDepthMeters.coerceIn(1.5f, 10.0f)
+        }
+    }
+
+    suspend fun updateOverlayMaxDistance(maxDistanceMeters: Float) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.OVERLAY_MAX_DIST] = maxDistanceMeters.coerceIn(3.0f, 15.0f)
         }
     }
 

@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,6 +64,7 @@ fun SettingsScreen(
     onUpdateGreenThresholds: (minPhotos: Int, minDirs: Int, maxDistMeters: Float) -> Unit,
     onUpdateCaptureThresholds: (moveMeters: Float, turnDeg: Float, minSharpness: Double) -> Unit,
     onUpdateDepthSettings: (minConf: Int, maxDepthMeters: Float) -> Unit,
+    onUpdateOverlayMaxDistance: (maxDistanceMeters: Float) -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -351,6 +353,51 @@ fun SettingsScreen(
                         },
                         testTagPrefix = "depth_conf",
                     )
+
+                    // Live overlay visibility range slider (3 to 15 m, fades over last 2 m)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SlateSurfaceHigh, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        val rangeM = settings.overlayMaxDistanceMeters.coerceIn(3.0f, 15.0f)
+                        val fadeStartM = (rangeM - 2.0f).coerceAtLeast(0.0f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Live overlay range",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.1f m (fades %.1f–%.1f m)",
+                                    rangeM,
+                                    fadeStartM,
+                                    rangeM,
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SurveyCyan,
+                            )
+                        }
+                        Slider(
+                            value = rangeM,
+                            onValueChange = { raw ->
+                                val snapped = (kotlin.math.round(raw * 2f) / 2f).coerceIn(3.0f, 15.0f)
+                                onUpdateOverlayMaxDistance(snapped)
+                            },
+                            valueRange = 3.0f..15.0f,
+                            steps = 23, // 0.5 m increments from 3.0 to 15.0
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("overlay_range_slider"),
+                        )
+                    }
                 }
             }
         }
