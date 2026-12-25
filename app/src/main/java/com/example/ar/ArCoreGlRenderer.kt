@@ -8,6 +8,7 @@ import android.opengl.GLES20
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
 import com.example.data.ScanSettings
@@ -44,7 +45,12 @@ class ArCoreGlRenderer(
     private val voxelMap: SparseVoxelMap,
     private val onSurfaceTextureReady: (textureId: Int) -> Unit,
     private val onArFrameUpdate: (session: Session, frame: Frame) -> Unit,
-    private val getSession: () -> Session?,
+    /**
+     * Runs the given block with the active ARCore session while holding the controller's
+     * session lock, so the session cannot be paused/closed/replaced in the middle of a frame.
+     * The block is not called when no session is ready.
+     */
+    private val withSession: (block: (Session) -> Unit) -> Unit,
     private val getSettings: () -> ScanSettings,
     private val getOverlayMode: () -> OverlayMode,
     private val getPins: () -> List<MapPin>,
@@ -112,6 +118,12 @@ class ArCoreGlRenderer(
     private var cachedGreenDist: Float = -1f
     private var cachedInstanceBuffer: FloatBuffer? = null
     private var cachedVoxelCount: Int = 0
+    private var instanceScratch: FloatArray? = null
+    private var lastInstanceSyncMs: Long = 0L
+
+    private var cachedDisplay: Display? = null
+    private var lastDisplayRotation: Int = -1
+    private var depthRowScratch: ByteArray? = null
 
     private val viewMatrix = FloatArray(16)
     private val projMatrix = FloatArray(16)
@@ -178,6 +190,7 @@ class ArCoreGlRenderer(
         instanceVboId = vbos[2]
         instanceVboCapacityBytes = 0
         cachedMapVersion = -1L
+        lastInstanceSyncMs = 0L
         depthTextureWidth = 0
         depthTextureHeight = 0
         lastDepthTimestampNs = -1L
@@ -215,12 +228,24 @@ class ArCoreGlRenderer(
     override fun onDrawFrame(gl: GL10?) {
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-        val session = getSession() ?: return
+        withSession { session -> drawFrameWithSession(session) }
+    }
+
+    private fun drawFrameWithSession(session: Session) {
         try {
-            if (displayGeometryDirty) {
-                val dm = context.getSystemService(DisplayManager::class.java)
-                val rotation = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            // The activity is sensorLandscape: flipping the phone 180° changes the display
+            // rotation WITHOUT a surface size change, so onSurfaceChanged never fires. Check the
+            // rotation every frame or the camera image ends up upside down after a flip.
+            var display = cachedDisplay
+            if (display == null) {
+                display = context.getSystemService(DisplayManager::class.java)
+                    ?.getDisplay(Display.DEFAULT_DISPLAY)
+                cachedDisplay = display
+            }
+            val rotation = display?.rotation ?: Surface.ROTATION_0
+            if (displayGeometryDirty || rotation != lastDisplayRotation) {
                 session.setDisplayGeometry(rotation, viewportWidth, viewportHeight)
+                lastDisplayRotation = rotation
                 displayGeometryDirty = false
             }
 
@@ -338,7 +363,11 @@ class ArCoreGlRenderer(
                 compactDepthBuffer = dst
             }
             dst.clear()
-            val rowScratch = ByteArray(rowBytes)
+            var rowScratch = depthRowScratch
+            if (rowScratch == null || rowScratch.size < rowBytes) {
+                rowScratch = ByteArray(rowBytes)
+                depthRowScratch = rowScratch
+            }
             for (y in 0 until height) {
                 srcBuf.position(y * rowStride)
                 srcBuf.get(rowScratch, 0, rowBytes)
@@ -389,7 +418,20 @@ class ArCoreGlRenderer(
 
         if (currentVersion == cachedMapVersion && !thresholdsChanged) return
 
-        val (arr, count) = voxelMap.buildGlInstanceSnapshot(settings)
+        // While recording, the map version changes on nearly every depth frame. Rebuilding and
+        // re-uploading every voxel each time costs several MB of copying per frame on a big
+        // map, so refresh the overlay at most ~4 times a second.
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!thresholdsChanged &&
+            cachedMapVersion != -1L &&
+            nowMs - lastInstanceSyncMs < INSTANCE_SYNC_MIN_INTERVAL_MS
+        ) {
+            return
+        }
+        lastInstanceSyncMs = nowMs
+
+        val (arr, count) = voxelMap.buildGlInstanceSnapshot(settings, reuse = instanceScratch)
+        instanceScratch = arr
         cachedVoxelCount = count
         cachedMapVersion = currentVersion
         cachedGreenPhotos = settings.greenMinPhotos
@@ -620,6 +662,8 @@ class ArCoreGlRenderer(
     }
 
     companion object {
+        private const val INSTANCE_SYNC_MIN_INTERVAL_MS = 250L
+
         // Unit quad in [-1, 1] x [-1, 1] (2 triangles, 6 vertices)
         private val UNIT_QUAD_VERTICES = floatArrayOf(
             -1f, -1f,

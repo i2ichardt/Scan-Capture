@@ -88,10 +88,13 @@ data class PoseData(
      * Transforms a 3D point from local camera coordinates into world coordinates.
      */
     fun transformPoint(px: Float, py: Float, pz: Float, out: FloatArray) {
-        val (rx, ry, rz) = rotateVector(qx, qy, qz, qw, px, py, pz)
-        out[0] = rx + tx
-        out[1] = ry + ty
-        out[2] = rz + tz
+        // Same math as rotateVector(), inlined so the per-depth-pixel loops allocate nothing.
+        val ax = 2f * (qy * pz - qz * py)
+        val ay = 2f * (qz * px - qx * pz)
+        val az = 2f * (qx * py - qy * px)
+        out[0] = px + qw * ax + (qy * az - qz * ay) + tx
+        out[1] = py + qw * ay + (qz * ax - qx * az) + ty
+        out[2] = pz + qw * az + (qx * ay - qy * ax) + tz
     }
 
     /**

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +29,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ar.ArCoreSupportStatus
@@ -205,42 +209,68 @@ fun ScanCaptureRoot(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        when (activeScreen) {
-            AppScreen.CAPTURE -> {
-                CaptureHudScreen(
-                    arController = viewModel.arController,
-                    hudState = hudState,
-                    hasCameraPermission = hasCameraPermission,
-                    deferArSessionStart = isLocationPromptInFlight,
-                    isVerifying = isVerifying,
-                    onRequestCameraPermission = {
-                        try {
-                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                        } catch (_: Exception) {
-                        }
-                    },
-                    onOpenAppSettings = {
-                        try {
-                            val intent = Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", context.packageName, null),
-                            )
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
-                        }
-                    },
-                    onRetryArCoreInstall = {
-                        if (activity != null) {
-                            viewModel.arController.resumeArSession(activity)
-                        }
-                    },
-                    onExpandMap = { viewModel.navigateTo(AppScreen.FULL_MAP) },
-                    onOpenScans = { viewModel.navigateTo(AppScreen.SCANS) },
-                    onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
-                    onCheckLastScan = { viewModel.checkLastScan() },
-                )
+    // Pick up a camera permission granted from the system Settings page while we were away.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !hasCameraPermission) {
+                val grantedNow = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (grantedNow) {
+                    if (!hasFineLocationPermission && !locationPromptAttempted) {
+                        isLocationPromptInFlight = true
+                    }
+                    hasCameraPermission = true
+                }
             }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // The capture screen stays alive underneath the full-screen map. Removing it paused
+        // the AR session (camera off, tracking reset) every time the map was opened, even in
+        // the middle of a recording, and froze the map it was supposed to show live.
+        if (activeScreen == AppScreen.CAPTURE || activeScreen == AppScreen.FULL_MAP) {
+            CaptureHudScreen(
+                arController = viewModel.arController,
+                hudState = hudState,
+                hasCameraPermission = hasCameraPermission,
+                deferArSessionStart = isLocationPromptInFlight,
+                isVerifying = isVerifying,
+                onRequestCameraPermission = {
+                    try {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    } catch (_: Exception) {
+                    }
+                },
+                onOpenAppSettings = {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        )
+                        context.startActivity(intent)
+                    } catch (_: Exception) {
+                    }
+                },
+                onRetryArCoreInstall = {
+                    if (activity != null) {
+                        viewModel.arController.resumeArSession(activity)
+                    }
+                },
+                onExpandMap = { viewModel.navigateTo(AppScreen.FULL_MAP) },
+                onOpenScans = { viewModel.navigateTo(AppScreen.SCANS) },
+                onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
+                onCheckLastScan = { viewModel.checkLastScan() },
+            )
+        }
+
+        when (activeScreen) {
+            AppScreen.CAPTURE -> Unit
 
             AppScreen.FULL_MAP -> {
                 FullScreenMapOverlay(

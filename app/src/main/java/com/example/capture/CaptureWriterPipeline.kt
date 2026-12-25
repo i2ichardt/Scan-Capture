@@ -39,11 +39,14 @@ sealed interface WriterCommand {
         val depthRecord: DepthFrameRecord?,
         val depthMm: ShortArray?,
         val confidenceBytes: ByteArray?,
+        /** All frames of the segment so far; only needed (and non-empty) on flush frames. */
         val currentSegmentFramesSnapshot: List<CapturedFrameRecord>,
         val depthModeName: String,
         val settings: ScanSettings,
         val createdIsoUtc: String,
         val totalDepthSavedSoFar: Int,
+        /** Number of photos in the segment including this one. */
+        val segmentFrameCount: Int = currentSegmentFramesSnapshot.size,
         val cameraMode: String = "STANDARD_ARCORE",
         val exposureLocked: Boolean = false,
         val remeterEvents: List<RemeterEventRecord> = emptyList(),
@@ -93,6 +96,14 @@ class CaptureWriterPipeline(
     private val dispatcher = ioExecutor.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
+    // Finalizing a segment rebuilds the dense point cloud from every saved depth PNG and JPEG,
+    // which can take a long time. When a segment is split off mid-scan, that must not block
+    // the photo writer above: recording continues into the next segment, and a stalled writer
+    // fills the 4-frame queue and drops photos ("No photo: storage queue").
+    private val finalizeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ScanCapture-Finalize").apply { priority = Thread.NORM_PRIORITY - 1 }
+    }
+
     // Bounded queue of 4 pending capture frames prevents memory blowup on high-res sensors
     private val frameQueue = Channel<WriterCommand.SaveFrame>(capacity = 4)
     private val controlQueue = Channel<WriterCommand.FinalizeSegment>(capacity = Channel.UNLIMITED)
@@ -114,7 +125,7 @@ class CaptureWriterPipeline(
                         val queued = frameQueue.tryReceive().getOrNull() ?: break
                         processSaveFrame(queued)
                     }
-                    processFinalizeSegment(finalizeCmd)
+                    submitFinalize(finalizeCmd)
                     continue
                 }
                 // Suspend cleanly until either channel has work
@@ -125,7 +136,7 @@ class CaptureWriterPipeline(
                             val queued = frameQueue.tryReceive().getOrNull() ?: break
                             processSaveFrame(queued)
                         }
-                        processFinalizeSegment(cmd)
+                        submitFinalize(cmd)
                     }
                 }
             }
@@ -154,6 +165,19 @@ class CaptureWriterPipeline(
     suspend fun finalizeSegment(cmd: WriterCommand.FinalizeSegment): Boolean {
         controlQueue.send(cmd)
         return cmd.completion.await()
+    }
+
+    /**
+     * Called on the writer thread once every photo of the segment queued so far is on disk.
+     * The heavy finalize work then runs on its own thread, in submission order.
+     */
+    private fun submitFinalize(cmd: WriterCommand.FinalizeSegment) {
+        try {
+            finalizeExecutor.execute { processFinalizeSegment(cmd) }
+        } catch (_: Exception) {
+            // Executor already shut down (app closing): never leave the caller waiting.
+            cmd.completion.complete(false)
+        }
     }
 
     private fun processSaveFrame(cmd: WriterCommand.SaveFrame) {
@@ -213,8 +237,8 @@ class CaptureWriterPipeline(
             )
 
             // Periodically flush transforms.json & metadata.json as we go so battery loss keeps the scan
-            val count = cmd.currentSegmentFramesSnapshot.size
-            if (count == 1 || count % 5 == 0) {
+            val count = cmd.segmentFrameCount
+            if (cmd.currentSegmentFramesSnapshot.isNotEmpty() && shouldFlushTransforms(count)) {
                 val transforms = NerfstudioFormatters.buildTransformsJson(
                     frames = cmd.currentSegmentFramesSnapshot,
                     defaultIntrinsics = cmd.frameRecord.intrinsics,
@@ -327,7 +351,9 @@ class CaptureWriterPipeline(
             segDir.writeText("metadata.json", "application/json", metadataJson)
             cmd.onProgress?.invoke(1.0f, "Saved ${rebuildResult.pointCount} points")
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Includes OutOfMemoryError from a very large rebuild: report it instead of
+            // leaving Stop waiting forever on the completion.
             onWriteError(e.message ?: "Failed finalizing segment")
             false
         }
@@ -337,9 +363,23 @@ class CaptureWriterPipeline(
     fun close() {
         scope.cancel()
         ioExecutor.shutdown()
+        finalizeExecutor.shutdown()
     }
 
     companion object {
+        /**
+         * Whether the in-progress transforms.json / metadata.json should be re-written after
+         * photo number [frameCount]. Every photo is already appended to frames.csv (with its
+         * pose), so these files are only a convenience snapshot for a scan that never reaches
+         * Stop. Re-writing the whole, ever-growing file every 5 photos made long scans
+         * progressively slower; back off to every 25 photos after the first 50.
+         */
+        fun shouldFlushTransforms(frameCount: Int): Boolean {
+            return frameCount == 1 ||
+                (frameCount <= 50 && frameCount % 5 == 0) ||
+                frameCount % 25 == 0
+        }
+
         fun nowIsoUtc(): String {
             val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
             fmt.timeZone = TimeZone.getTimeZone("UTC")

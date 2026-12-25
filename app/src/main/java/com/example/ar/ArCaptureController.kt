@@ -263,6 +263,15 @@ class ArCaptureController(
 
     private val isFinalizing = AtomicBoolean(false)
 
+    // Top-down map cell cache (guarded by mapRefreshLock)
+    private val mapRefreshLock = Any()
+    private var lastMapSnapshot: TopDownMapSnapshot? = null
+    private var mapCellsVersion = -1L
+    private var mapCellsBuiltMs = 0L
+    private var mapCellsGreenPhotos = -1
+    private var mapCellsGreenDirs = -1
+    private var mapCellsGreenDist = -1f
+
     private val sharedCameraManager: SharedCameraManager = SharedCameraManager(
         context = context,
         onCameraStreaming = {
@@ -314,10 +323,19 @@ class ArCaptureController(
         },
     )
 
-    fun getSession(): Session? {
-        if (!isSessionResumed) return null
-        if (isUsingSharedCamera && !sharedCameraManager.isStreaming) return null
-        return session
+    /**
+     * Runs [block] with the active, resumed ARCore session while holding the session lock.
+     * The GL thread renders and captures inside this call, so the main thread can never pause,
+     * close or swap the session (lifecycle pause, Shared Camera fallback) in the middle of a
+     * frame. [block] is skipped when no session is ready.
+     */
+    fun withActiveSession(block: (Session) -> Unit) {
+        synchronized(sessionLock) {
+            if (!isSessionResumed) return
+            if (isUsingSharedCamera && !sharedCameraManager.isStreaming) return
+            val active = session ?: return
+            block(active)
+        }
     }
 
     fun getCurrentPins(): List<MapPin> = synchronized(stateLock) { pins.toList() }
@@ -479,9 +497,17 @@ class ArCaptureController(
     }
 
     private fun startSharedCameraWatchdog() {
+        // Tie this watchdog to the camera start it was created for. Without this, a watchdog
+        // left over from before a quick pause/resume could fire just after the restart (when
+        // the frame counter was reset to 0) and wrongly drop Shared Camera mode.
+        val startedMsForThisWatchdog = sharedCameraStartedMs
         scope.launch(Dispatchers.Default) {
             delay(SHARED_CAMERA_START_WATCHDOG_MS)
-            if (isUsingSharedCamera && isSessionResumed && sharedCameraFrameCount == 0) {
+            if (isUsingSharedCamera &&
+                isSessionResumed &&
+                sharedCameraStartedMs == startedMsForThisWatchdog &&
+                sharedCameraFrameCount == 0
+            ) {
                 requestFallbackToStandardArCore("no camera frames received in Shared Camera mode")
             }
         }
@@ -538,8 +564,57 @@ class ArCaptureController(
         poseHistory.clear()
         lastFramePose = null
         lastFrameTimestampNs = 0L
+        val hadSession = session != null
         session = null
         isUsingSharedCamera = false
+        if (hadSession) {
+            onArWorldCoordinatesLost()
+        }
+    }
+
+    /**
+     * A closed ARCore session takes its world coordinate system and its anchors with it; the
+     * next session starts from a new origin. Anything positioned in the old coordinates must
+     * not be mixed with the new ones:
+     * - during a scan, the next tracked frame starts a new numbered segment;
+     * - when idle, the live coverage map, path and pins are simply cleared.
+     */
+    private fun onArWorldCoordinatesLost() {
+        anchorManager.detachAll()
+        jumpDetector.reset()
+        synchronized(stateLock) {
+            if (activeScanDir != null) {
+                needsSegmentSplitOnNextGoodTracking = true
+                clearPendingCaptureWindow()
+            } else {
+                voxelMap.clear()
+                pathPoints.clear()
+                pins.clear()
+            }
+        }
+    }
+
+    /**
+     * Drops everything positioned in the current ARCore coordinates without starting a new
+     * segment folder. Used when the coordinates changed but the current segment has no photos
+     * yet, so there is nothing to split off.
+     */
+    private fun resetLiveMapForNewCoordinates() {
+        synchronized(stateLock) {
+            anchorManager.detachAll()
+            jumpDetector.reset()
+            poseHistory.clear()
+            voxelMap.clear()
+            pathPoints.clear()
+            pins.clear()
+            lastCapturedPose = null
+            isPoseJumpActive = false
+            jumpJustRecoveredFlagForNextFrame = false
+            clearPendingCaptureWindow()
+            lastKnownVoxelCount = 0
+            lastVoxelGrowthMs = SystemClock.elapsedRealtime()
+        }
+        refreshTopDownMap(force = true)
     }
 
     private fun configureSession(arSession: Session) {
@@ -659,6 +734,10 @@ class ArCaptureController(
 
     fun cycleOverlayMode() {
         _hudState.update { it.copy(overlayMode = it.overlayMode.next()) }
+    }
+
+    fun showStatusToast(message: String) {
+        _hudState.update { it.copy(statusToast = message) }
     }
 
     fun clearStatusToast() {
@@ -861,7 +940,7 @@ class ArCaptureController(
                     correctedFrames = corrected,
                     depthRecords = correctedDepths,
                     intrinsics = lastIntrinsics,
-                    plyVertices = voxelMap.exportPlyVertices(),
+                    plyVertices = fallbackPlyVerticesLocked(),
                     createdUtc = activeSegmentCreatedUtc,
                     imageWidth = selectedCpuWidth.coerceAtLeast(lastIntrinsics.width),
                     imageHeight = selectedCpuHeight.coerceAtLeast(lastIntrinsics.height),
@@ -1001,14 +1080,20 @@ class ArCaptureController(
                     }
                 }
             } else {
-                val shouldSplit = synchronized(stateLock) {
-                    val flag = needsSegmentSplitOnNextGoodTracking && segmentFrames.isNotEmpty()
-                    if (flag) needsSegmentSplitOnNextGoodTracking = false
-                    flag
+                // 0 = nothing to do, 1 = split into a new segment, 2 = segment has no photos
+                // yet, so just drop the old-coordinate map instead of creating an empty folder.
+                val splitAction = synchronized(stateLock) {
+                    if (!needsSegmentSplitOnNextGoodTracking) {
+                        0
+                    } else {
+                        needsSegmentSplitOnNextGoodTracking = false
+                        if (segmentFrames.isNotEmpty()) 1 else 2
+                    }
                 }
                 trackingLostSinceMs = 0L
-                if (shouldSplit) {
-                    startNextSegmentInSameScan()
+                when (splitAction) {
+                    1 -> startNextSegmentInSameScan()
+                    2 -> resetLiveMapForNewCoordinates()
                 }
             }
         } else {
@@ -1029,6 +1114,10 @@ class ArCaptureController(
             lastKnownCameraPose = cameraPose
 
             val frameTsNs = frame.timestamp
+            // Record this frame's pose BEFORE looking up the depth pose. Raw depth is often
+            // stamped with the current frame's time; if the current pose is not in the history
+            // yet, the lookup returns the previous frame's pose (one frame of motion off).
+            poseHistory.record(frameTsNs, cameraPose)
             val frameElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
             val frameWallEpochMs = System.currentTimeMillis()
             if (recState == RecordingState.RECORDING) {
@@ -1094,6 +1183,11 @@ class ArCaptureController(
                     ) >= 0.15
                 ) {
                     pathPoints.add(cameraPose.tx to cameraPose.tz)
+                    // The path is copied for the map several times a second; keep it bounded
+                    // on very long sessions by dropping the oldest stretch (~750 m kept).
+                    if (pathPoints.size > MAX_PATH_POINTS) {
+                        pathPoints.subList(0, MAX_PATH_POINTS / 4).clear()
+                    }
                 }
             }
 
@@ -1183,24 +1277,40 @@ class ArCaptureController(
                 } else {
                     null
                 }
+                // "Depth available" means depth can actually be compared against the map. With
+                // a (nearly) empty map - e.g. right after Start or a segment split - there is
+                // nothing to compare against, so a flagged jump could never be cleared by depth
+                // and capture would stay blocked. Let the detector use its no-depth rule then.
+                val canCompareDepthToMap = isDepthSupported &&
+                    voxelMap.getVoxelCount() >= SparseVoxelMap.MIN_VOXELS_FOR_DEPTH_AGREEMENT
                 val jumpEval = jumpDetector.evaluate(
                     pose = cameraPose,
                     timestampNs = frameTsNs,
                     nowMs = nowMs,
                     depthAgreement = depthAgreement,
-                    depthAvailable = isDepthSupported,
+                    depthAvailable = canCompareDepthToMap,
                 )
                 isPoseJumpActive = jumpEval.isJumpActive
                 poseJumpBlocked = jumpEval.isJumpActive
                 if (jumpEval.newlyTriggered) {
                     vibrateAlert()
+                    // Do not interpolate depth poses across the discontinuity.
+                    poseHistory.clear()
+                    poseHistory.record(frameTsNs, cameraPose)
                 }
                 if (jumpEval.recovered) {
                     jumpJustRecoveredFlagForNextFrame = true
                     _hudState.update { it.copy(statusToast = "Position matched map — resumed capturing") }
                 }
-                if (jumpEval.shouldStartNewSegment && synchronized(stateLock) { segmentFrames.isNotEmpty() }) {
-                    startNextSegmentInSameScan()
+                if (jumpEval.shouldStartNewSegment) {
+                    if (synchronized(stateLock) { segmentFrames.isNotEmpty() }) {
+                        startNextSegmentInSameScan()
+                    } else {
+                        // No photos in this segment yet: nothing to split off. Adopt the new
+                        // coordinates in place, otherwise the jump flag would block capture
+                        // forever (no photos could ever be saved to make a split possible).
+                        resetLiveMapForNewCoordinates()
+                    }
                     poseJumpBlocked = false
                     isPoseJumpActive = false
                 }
@@ -1208,10 +1318,7 @@ class ArCaptureController(
                 isPoseJumpActive = false
             }
 
-            // Record pose into history only when tracking is not flagged as a jump
-            if (!poseJumpBlocked) {
-                poseHistory.record(frameTsNs, cameraPose)
-            } else {
+            if (poseJumpBlocked) {
                 clearPendingCaptureWindow()
             }
 
@@ -1356,11 +1463,19 @@ class ArCaptureController(
                             null
                         }
 
-                        val snapshotFrames = synchronized(stateLock) {
-                            val copy = ArrayList(segmentFrames)
-                            copy.add(frameRecord)
-                            copy
-                        }
+                        // transforms.json is only re-written on some frames; copying the whole
+                        // frame list for every photo is wasted work on long scans.
+                        val snapshotFrames: List<CapturedFrameRecord> =
+                            if (CaptureWriterPipeline.shouldFlushTransforms(nextFrameNum)) {
+                                synchronized(stateLock) {
+                                    val copy = ArrayList<CapturedFrameRecord>(segmentFrames.size + 1)
+                                    copy.addAll(segmentFrames)
+                                    copy.add(frameRecord)
+                                    copy
+                                }
+                            } else {
+                                emptyList()
+                            }
                         val depthSoFar = synchronized(stateLock) {
                             segmentDepthRecords.size + if (depthRec != null) 1 else 0
                         }
@@ -1379,7 +1494,7 @@ class ArCaptureController(
                                 null
                             }
                         }
-                        val enqueued = writerPipeline.tryEnqueueFrame(
+                        val saveCommand =
                             WriterCommand.SaveFrame(
                                 segmentDirs = segDirs,
                                 frameRecord = frameRecord,
@@ -1390,6 +1505,7 @@ class ArCaptureController(
                                 depthMm = if (commitWithDepth) freshDepthMm else null,
                                 confidenceBytes = if (commitWithDepth) freshConfidence else null,
                                 currentSegmentFramesSnapshot = snapshotFrames,
+                                segmentFrameCount = nextFrameNum,
                                 depthModeName = if (isDepthSupported) "AUTOMATIC_RAW_DEPTH" else "FEATURE_POINTS_FALLBACK",
                                 settings = settings,
                                 createdIsoUtc = activeSegmentCreatedUtc,
@@ -1403,9 +1519,13 @@ class ArCaptureController(
                                 segmentStartClocks = startClocksSnap,
                                 segmentEndClocks = endClocksSnap,
                             )
-                        )
-                        if (enqueued) {
-                            synchronized(stateLock) {
+                        // Enqueue and record the frame in one step under the state lock, and
+                        // never after Stop has taken its snapshot. Otherwise a photo could be
+                        // written to disk that the final transforms.json does not list.
+                        val enqueued = synchronized(stateLock) {
+                            if (isFinalizing.get() || activeSegmentDirs !== segDirs) {
+                                false
+                            } else if (writerPipeline.tryEnqueueFrame(saveCommand)) {
                                 segmentFrames.add(frameRecord)
                                 if (depthRec != null) {
                                     segmentDepthRecords.add(depthRec)
@@ -1414,7 +1534,12 @@ class ArCaptureController(
                                 }
                                 totalPhotosAcrossScan++
                                 lastCapturedPose = commitFrame.cameraPose
+                                true
+                            } else {
+                                false
                             }
+                        }
+                        if (enqueued) {
                             jumpJustRecoveredFlagForNextFrame = false
                             lastSavedPhotoWallMs = nowMs
                             lastBlurRejectWallMs = 0L
@@ -1425,7 +1550,7 @@ class ArCaptureController(
                             capturedNv21ForColor = commitFrame.nv21
                             capturedWidthForColor = commitFrame.width
                             capturedHeightForColor = commitFrame.height
-                        } else {
+                        } else if (!isFinalizing.get()) {
                             // Bounded background queue is full: ask user to slow down!
                             lastSlowDownTimeMs = nowMs
                             lastQueueFullWallMs = nowMs
@@ -1513,11 +1638,23 @@ class ArCaptureController(
     }
 
     private fun startNextSegmentInSameScan() {
-        if (synchronized(stateLock) { activeScanDir } == null) return
+        // Stop is already saving this scan: do not split underneath it.
+        if (isFinalizing.get()) return
+        val (scanDirForNewSegment, newSegIndex) = synchronized(stateLock) {
+            (activeScanDir ?: return) to (activeSegmentIndex + 1)
+        }
+        // Create the new folder first. If that fails, keep recording into the current segment
+        // (with GPS/heading logging still running) instead of silently losing the logger.
+        val newSegDirs = storageManager.createSegmentFolder(scanDirForNewSegment, newSegIndex)
+        if (newSegDirs == null) {
+            _hudState.update {
+                it.copy(statusToast = "Could not create Segment $newSegIndex folder — continuing in current segment")
+            }
+            return
+        }
         val prevLocSummary = locationLogger.stopSegment()
-        var startedNewSegDirs: SegmentDirs? = null
         val prevSnapshot = synchronized(stateLock) {
-            val scanDir = activeScanDir ?: return
+            if (activeScanDir !== scanDirForNewSegment || isFinalizing.get()) return
             val prevSegDirs = activeSegmentDirs
             val endClocks = if (lastSegmentArcoreTsNs > 0L && lastSegmentElapsedRealtimeNs > 0L) {
                 ClockPair(
@@ -1539,7 +1676,7 @@ class ArCaptureController(
                     correctedFrames = correctedFrames,
                     depthRecords = correctedDepths,
                     intrinsics = lastIntrinsics,
-                    plyVertices = voxelMap.exportPlyVertices(),
+                    plyVertices = fallbackPlyVerticesLocked(),
                     createdUtc = activeSegmentCreatedUtc,
                     imageWidth = selectedCpuWidth.coerceAtLeast(lastIntrinsics.width),
                     imageHeight = selectedCpuHeight.coerceAtLeast(lastIntrinsics.height),
@@ -1555,11 +1692,6 @@ class ArCaptureController(
             } else {
                 null
             }
-
-            val newSegIndex = activeSegmentIndex + 1
-            val newSegDirs = storageManager.createSegmentFolder(scanDir, newSegIndex)
-                ?: return
-            startedNewSegDirs = newSegDirs
 
             anchorManager.detachAll()
             jumpDetector.reset()
@@ -1592,9 +1724,9 @@ class ArCaptureController(
             prevSnapshotPair(corrected, newSegIndex)
         }
 
-        startedNewSegDirs?.let { locationLogger.startSegment(it) }
+        locationLogger.startSegment(newSegDirs)
 
-        val (toFinalize, newSegIndex) = prevSnapshot
+        val (toFinalize, _) = prevSnapshot
         if (toFinalize != null) {
             scope.launch(Dispatchers.Default) {
                 writerPipeline.finalizeSegment(
@@ -1634,6 +1766,15 @@ class ArCaptureController(
     }
 
     private fun prevSnapshotPair(snap: FinalizeSnapshot?, idx: Int) = snap to idx
+
+    /**
+     * The 10 cm live voxels are only written to points.ply when the segment saved no depth
+     * frames (otherwise the 2.5 cm cloud is rebuilt from the depth PNGs). Skip building a
+     * list of up to 220k vertices when it would be thrown away. Caller holds stateLock.
+     */
+    private fun fallbackPlyVerticesLocked(): List<com.example.export.PlyVertex> {
+        return if (segmentDepthRecords.isEmpty()) voxelMap.exportPlyVertices() else emptyList()
+    }
 
     private fun publishHudUpdate(nowMs: Long, tracking: TrackingState, isGoodTracking: Boolean) {
         val warnings = mutableListOf<String>()
@@ -1749,12 +1890,37 @@ class ArCaptureController(
         val (pathCopy, pinsCopy) = synchronized(stateLock) {
             pathPoints.toList() to pins.toList()
         }
-        val snapshot = voxelMap.buildTopDownSnapshot(
-            settings = currentSettings,
-            pathPoints = pathCopy,
-            cameraPose = lastKnownCameraPose,
-            pins = pinsCopy,
-        )
+        val settings = currentSettings
+        val snapshot = synchronized(mapRefreshLock) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val version = voxelMap.getVersion()
+            val thresholdsSame = settings.greenMinPhotos == mapCellsGreenPhotos &&
+                settings.greenMinDirections == mapCellsGreenDirs &&
+                settings.greenMaxDistanceMeters == mapCellsGreenDist
+            // Rebuilding the coloured cells walks every voxel. Do it only when the map
+            // actually changed, and at most once a second while it keeps changing; the camera
+            // marker, path and pins still refresh on every call.
+            val canReuseCells = mapCellsVersion != -1L &&
+                thresholdsSame &&
+                (version == mapCellsVersion ||
+                    (!force && nowMs - mapCellsBuiltMs < MAP_CELLS_REBUILD_INTERVAL_MS))
+            if (!canReuseCells) {
+                mapCellsVersion = version
+                mapCellsBuiltMs = nowMs
+                mapCellsGreenPhotos = settings.greenMinPhotos
+                mapCellsGreenDirs = settings.greenMinDirections
+                mapCellsGreenDist = settings.greenMaxDistanceMeters
+            }
+            val built = voxelMap.buildTopDownSnapshot(
+                settings = settings,
+                pathPoints = pathCopy,
+                cameraPose = lastKnownCameraPose,
+                pins = pinsCopy,
+                reuseCellsFrom = if (canReuseCells) lastMapSnapshot else null,
+            )
+            lastMapSnapshot = built
+            built
+        }
         _hudState.update { it.copy(mapSnapshot = snapshot) }
     }
 
@@ -1947,5 +2113,7 @@ class ArCaptureController(
         private const val SHARED_CAMERA_START_WATCHDOG_MS = 4_500L
         private const val SHARED_CAMERA_TRACKING_WATCHDOG_MS = 6_000L
         private const val SHARED_CAMERA_DEPTH_WATCHDOG_MS = 5_000L
+        private const val MAX_PATH_POINTS = 5_000
+        private const val MAP_CELLS_REBUILD_INTERVAL_MS = 1_000L
     }
 }

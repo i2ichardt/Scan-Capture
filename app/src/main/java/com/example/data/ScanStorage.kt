@@ -15,6 +15,7 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -183,6 +184,44 @@ class SafDirHandle(
     override val pathOrUri: String get() = doc.uri.toString()
     override val isSaf: Boolean get() = true
 
+    // DocumentFile.findFile() lists the WHOLE folder and then asks the provider for the name
+    // of every entry, one query each. Doing that before every photo/depth/CSV write made each
+    // save slower as the folder filled up (the 500th photo cost ~500 extra queries per file),
+    // which backs up the writer queue and drops photos on long scans. Instead, list the folder
+    // once per handle and remember the files this handle creates.
+    //
+    // The cache is only trusted for names it contains; this handle is the only writer of its
+    // folder while a scan is recording, and read paths (verify, ZIP, list) use fresh handles.
+    private val childLock = Any()
+    private var childFilesByName: HashMap<String, DocumentFile>? = null
+
+    private fun cachedChildFilesLocked(): HashMap<String, DocumentFile> {
+        childFilesByName?.let { return it }
+        val map = HashMap<String, DocumentFile>()
+        for (child in doc.listFiles()) {
+            val childName = child.name ?: continue
+            if (child.isFile) map[childName] = child
+        }
+        childFilesByName = map
+        return map
+    }
+
+    private fun findOrCreateFile(fileName: String, mimeType: String): DocumentFile? {
+        synchronized(childLock) {
+            val cache = cachedChildFilesLocked()
+            cache[fileName]?.let { return it }
+            val created = doc.createFile(mimeType, fileName) ?: return null
+            cache[fileName] = created
+            return created
+        }
+    }
+
+    private fun findCachedFile(fileName: String): DocumentFile? {
+        synchronized(childLock) {
+            return cachedChildFilesLocked()[fileName]
+        }
+    }
+
     override fun getOrCreateSubdir(name: String): DirHandle? {
         val existing = doc.findFile(name)
         if (existing != null && existing.isDirectory) {
@@ -208,18 +247,16 @@ class SafDirHandle(
     }
 
     override fun fileExists(fileName: String): Boolean {
-        val f = doc.findFile(fileName)
-        return f != null && f.isFile
+        return findCachedFile(fileName) != null
     }
 
     override fun fileSize(fileName: String): Long {
-        val f = doc.findFile(fileName)
-        return if (f != null && f.isFile) f.length() else 0L
+        return findCachedFile(fileName)?.length() ?: 0L
     }
 
     override fun writeBytes(fileName: String, mimeType: String, bytes: ByteArray): Boolean {
         return try {
-            val target = doc.findFile(fileName) ?: doc.createFile(mimeType, fileName) ?: return false
+            val target = findOrCreateFile(fileName, mimeType) ?: return false
             context.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
                 out.write(bytes)
                 out.flush()
@@ -241,9 +278,9 @@ class SafDirHandle(
         line: String,
     ): Boolean {
         return try {
-            val existing = doc.findFile(fileName)
+            val existing = findCachedFile(fileName)
             val needsHeader = existing == null || existing.length() == 0L
-            val target = existing ?: doc.createFile(mimeType, fileName) ?: return false
+            val target = existing ?: findOrCreateFile(fileName, mimeType) ?: return false
             val text = if (needsHeader) "$headerIfNew\n$line\n" else "$line\n"
             context.contentResolver.openOutputStream(target.uri, "wa")?.use { out ->
                 out.write(text.toByteArray(Charsets.UTF_8))
@@ -261,7 +298,7 @@ class SafDirHandle(
 
     override fun openInputStream(fileName: String): InputStream? {
         return try {
-            val f = doc.findFile(fileName) ?: return null
+            val f = findCachedFile(fileName) ?: return null
             context.contentResolver.openInputStream(f.uri)
         } catch (_: Exception) {
             null
@@ -270,7 +307,7 @@ class SafDirHandle(
 
     override fun openOutputStream(fileName: String, mimeType: String): OutputStream? {
         return try {
-            val target = doc.findFile(fileName) ?: doc.createFile(mimeType, fileName) ?: return null
+            val target = findOrCreateFile(fileName, mimeType) ?: return null
             context.contentResolver.openOutputStream(target.uri, "wt")
         } catch (_: Exception) {
             null
@@ -408,6 +445,9 @@ class ScanStorageManager(private val context: Context) {
         withContext(Dispatchers.IO) {
             try {
                 ZipOutputStream(outputStream.buffered()).use { zos ->
+                    // Photos and depth PNGs are already compressed; fastest level keeps the
+                    // export quick while still shrinking the CSV/JSON/PLY text files.
+                    zos.setLevel(Deflater.BEST_SPEED)
                     zipDirectoryRecursive(scanDir, scanDir.name, zos)
                 }
                 true

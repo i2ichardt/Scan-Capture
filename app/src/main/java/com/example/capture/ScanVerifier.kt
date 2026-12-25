@@ -199,7 +199,9 @@ object ScanVerifier {
                         issues.add("Frame $i file_path '$filePath' does not end with .jpg")
                     }
                     val fileName = filePath.substringAfterLast('/')
-                    if (imagesDir == null || !imagesDir.fileExists(fileName)) {
+                    // Use the folder listing fetched once above; asking the folder per photo is
+                    // a full directory query each time on picked (SAF) folders.
+                    if (imagesDir == null || fileName !in diskImages) {
                         issues.add("Missing photo file: $filePath")
                     } else if (!hasValidJpegHeader(imagesDir, fileName)) {
                         issues.add("Corrupted or empty JPEG file: $filePath")
