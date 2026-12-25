@@ -1,0 +1,6 @@
+{
+  "name": "Scan Capture",
+  "description": "Offline ARCore 3D photogrammetry capture tool with live voxel coverage heatmap and Nerfstudio dataset export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,713 @@
+package com.example.ui
+
+import android.app.Activity
+import android.opengl.GLSurfaceView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddLocationAlt
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.LayersClear
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
+import com.example.ar.ArCaptureController
+import com.example.ar.ArCoreGlRenderer
+import com.example.ar.ArCoreSupportStatus
+import com.example.ar.CaptureHudState
+import com.example.ar.RecordingState
+import com.example.ui.theme.AmberGold
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.HudScrim
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.PinAccent
+import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.SlateBorder
+import com.example.ui.theme.SlateSurface
+import com.example.ui.theme.SurveyCyan
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+@Composable
+fun CaptureHudScreen(
+    arController: ArCaptureController,
+    hudState: CaptureHudState,
+    hasCameraPermission: Boolean,
+    isVerifying: Boolean,
+    onRequestCameraPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onRetryArCoreInstall: () -> Unit,
+    onExpandMap: () -> Unit,
+    onOpenScans: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCheckLastScan: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Auto-clear status toast after 3.2 seconds
+    LaunchedEffect(hudState.statusToast) {
+        if (hudState.statusToast != null) {
+            delay(3200L)
+            arController.clearStatusToast()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg),
+    ) {
+        // 1. Live Full-Screen ARCore Camera + World-Locked 3D Voxel Overlay
+        if (hasCameraPermission && hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED) {
+            val renderer = remember(arController) {
+                ArCoreGlRenderer(
+                    context = context.applicationContext,
+                    voxelMap = arController.voxelMap,
+                    onSurfaceTextureReady = { /* texture bound inside onDrawFrame */ },
+                    onArFrameUpdate = { session, frame -> arController.onArFrame(session, frame) },
+                    getSession = { arController.getSession() },
+                    getSettings = { arController.currentSettings },
+                    getShowOverlay = { arController.hudState.value.showOverlay },
+                    getPins = { arController.getCurrentPins() },
+                )
+            }
+            val glSurfaceView = remember(context) {
+                GLSurfaceView(context).apply {
+                    preserveEGLContextOnPause = true
+                    setEGLContextClientVersion(2)
+                    setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+                    setRenderer(renderer)
+                    renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                }
+            }
+
+            DisposableEffect(lifecycleOwner, glSurfaceView, hasCameraPermission) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            if (activity != null && arController.resumeArSession(activity)) {
+                                glSurfaceView.onResume()
+                            }
+                        }
+                        Lifecycle.Event.ON_PAUSE -> {
+                            glSurfaceView.onPause()
+                            arController.pauseArSession()
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    activity != null &&
+                    arController.resumeArSession(activity)
+                ) {
+                    glSurfaceView.onResume()
+                }
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                    glSurfaceView.onPause()
+                    arController.pauseArSession()
+                }
+            }
+
+            AndroidView(
+                factory = { glSurfaceView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("ar_camera_surface"),
+            )
+        } else {
+            // Permission / ARCore availability gating card
+            ArGatingCard(
+                hasCameraPermission = hasCameraPermission,
+                arSupportStatus = hudState.arSupportStatus,
+                errorMessage = hudState.arErrorMessage,
+                onRequestCameraPermission = onRequestCameraPermission,
+                onOpenAppSettings = onOpenAppSettings,
+                onRetryArCoreInstall = onRetryArCoreInstall,
+                onOpenScans = onOpenScans,
+                onCheckLastScan = onCheckLastScan,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
+        // 2. Landscape Field-Instrument HUD Overlay
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            // Top Telemetry Strip
+            TopTelemetryBar(
+                hudState = hudState,
+                isVerifying = isVerifying,
+                onToggleOverlay = { arController.toggleOverlay() },
+                onCheckLastScan = onCheckLastScan,
+                onOpenScans = onOpenScans,
+                onOpenSettings = onOpenSettings,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth(),
+            )
+
+            // Center-Top Large Warnings Banner Stack
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 60.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (warning in hudState.activeWarnings.take(2)) {
+                    LargeWarningBanner(
+                        message = warning,
+                        isCritical = warning.startsWith("Tracking") ||
+                            warning.startsWith("Phone") ||
+                            warning.startsWith("Low storage"),
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = hudState.showNewSegmentPrompt,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    Button(
+                        onClick = { arController.requestNewSegmentNow() },
+                        colors = ButtonDefaults.buttonColors(containerColor = AmberGold, contentColor = ObsidianBg),
+                        modifier = Modifier.testTag("start_new_segment_button"),
+                    ) {
+                        Text(
+                            text = "Can't recover? Start Segment ${hudState.segmentIndex + 1}",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+
+                // Transient status toast
+                val toast = hudState.statusToast
+                AnimatedVisibility(visible = toast != null, enter = fadeIn(), exit = fadeOut()) {
+                    if (toast != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = SlateSurface.copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, SurveyCyan.copy(alpha = 0.6f)),
+                        ) {
+                            Text(
+                                text = toast,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom-Left: Top-Down Mini Map + Quick "Pin Here" Button
+            if (hasCameraPermission && hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED) {
+                Row(
+                    modifier = Modifier.align(Alignment.BottomStart),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MiniTopDownMapCard(
+                        snapshot = hudState.mapSnapshot,
+                        onExpand = onExpandMap,
+                    )
+                    FilledTonalButton(
+                        onClick = { arController.dropPinAtCurrentPosition() },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("hud_drop_pin_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddLocationAlt,
+                            contentDescription = null,
+                            tint = PinAccent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_drop_pin))
+                    }
+                }
+            }
+
+            // Right-Hand Ergonomic Landscape Capture Rail (Start / Pause / Resume / Stop)
+            if (hasCameraPermission && hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED) {
+                RightCaptureControlRail(
+                    recordingState = hudState.recordingState,
+                    onStart = { arController.startNewScan() },
+                    onPause = { arController.pauseRecording() },
+                    onResume = { arController.resumeRecording() },
+                    onStop = { arController.stopAndFinalizeScan() },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(top = 48.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopTelemetryBar(
+    hudState: CaptureHudState,
+    isVerifying: Boolean,
+    onToggleOverlay: () -> Unit,
+    onCheckLastScan: () -> Unit,
+    onOpenScans: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = HudScrim,
+        border = BorderStroke(1.dp, SlateBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // Left: Segment + Tracking + Depth mode status
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val trackColor = when {
+                    hudState.isTrackingGood -> SignalEmerald
+                    hudState.arSupportStatus == ArCoreSupportStatus.SUPPORTED -> AmberGold
+                    else -> CrimsonAlert
+                }
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(trackColor, CircleShape)
+                )
+                Text(
+                    text = String.format(Locale.US, "SEG %02d", hudState.segmentIndex),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SurveyCyan,
+                )
+                val depthColor = when (hudState.isDepthSupported) {
+                    true -> SignalEmerald
+                    false -> AmberGold
+                    null -> TextSecondary
+                }
+                Text(
+                    text = hudState.depthModeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = depthColor,
+                )
+            }
+
+            // Center: Photos, Elapsed Time, Free Storage
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                TelemetryMetric(label = "PHOTOS", value = "${hudState.photoCount}")
+                TelemetryMetric(label = "TIME", value = formatElapsedTime(hudState.elapsedMs))
+                TelemetryMetric(label = "FREE", value = formatBytes(hudState.freeStorageBytes))
+            }
+
+            // Right: Overlay toggle, Check Last Scan, Scans, Settings (all 48dp+ touch targets)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onToggleOverlay,
+                    modifier = Modifier.testTag("toggle_overlay_button"),
+                ) {
+                    Icon(
+                        imageVector = if (hudState.showOverlay) Icons.Default.Layers else Icons.Default.LayersClear,
+                        contentDescription = if (hudState.showOverlay) {
+                            stringResource(R.string.action_hide_overlay)
+                        } else {
+                            stringResource(R.string.action_show_overlay)
+                        },
+                        tint = if (hudState.showOverlay) SurveyCyan else TextSecondary,
+                    )
+                }
+                IconButton(
+                    onClick = onCheckLastScan,
+                    enabled = !isVerifying,
+                    modifier = Modifier.testTag("hud_check_last_scan_button"),
+                ) {
+                    if (isVerifying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = SignalEmerald,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.FactCheck,
+                            contentDescription = stringResource(R.string.action_check_last_scan),
+                            tint = SignalEmerald,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onOpenScans,
+                    modifier = Modifier.testTag("open_scans_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = stringResource(R.string.action_scans),
+                        tint = TextPrimary,
+                    )
+                }
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("open_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = stringResource(R.string.action_settings),
+                        tint = TextPrimary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryMetric(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = TextPrimary,
+        )
+    }
+}
+
+@Composable
+private fun LargeWarningBanner(
+    message: String,
+    isCritical: Boolean,
+) {
+    val bg = if (isCritical) CrimsonAlert.copy(alpha = 0.92f) else AmberGold.copy(alpha = 0.94f)
+    val fg = if (isCritical) Color.White else ObsidianBg
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        shadowElevation = 6.dp,
+        modifier = Modifier.testTag("warning_banner"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(22.dp),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = fg,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RightCaptureControlRail(
+    recordingState: RecordingState,
+    onStart: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = HudScrim,
+        border = BorderStroke(1.dp, SlateBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when (recordingState) {
+                RecordingState.IDLE -> {
+                    Button(
+                        onClick = onStart,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SignalEmerald,
+                            contentColor = ObsidianBg,
+                        ),
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(60.dp)
+                            .testTag("start_button"),
+                    ) {
+                        Icon(Icons.Default.FiberManualRecord, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_start), style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+                RecordingState.RECORDING -> {
+                    Button(
+                        onClick = onPause,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberGold,
+                            contentColor = ObsidianBg,
+                        ),
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(54.dp)
+                            .testTag("pause_button"),
+                    ) {
+                        Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_pause))
+                    }
+                    Button(
+                        onClick = onStop,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CrimsonAlert,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(54.dp)
+                            .testTag("stop_button"),
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_stop))
+                    }
+                }
+                RecordingState.PAUSED -> {
+                    Button(
+                        onClick = onResume,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SignalEmerald,
+                            contentColor = ObsidianBg,
+                        ),
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(54.dp)
+                            .testTag("resume_button"),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_resume))
+                    }
+                    Button(
+                        onClick = onStop,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CrimsonAlert,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(54.dp)
+                            .testTag("stop_button"),
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_stop))
+                    }
+                }
+                RecordingState.FINALIZING -> {
+                    Column(
+                        modifier = Modifier
+                            .width(108.dp)
+                            .padding(vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(color = SurveyCyan, modifier = Modifier.size(28.dp))
+                        Text(
+                            text = "Saving…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArGatingCard(
+    hasCameraPermission: Boolean,
+    arSupportStatus: ArCoreSupportStatus,
+    errorMessage: String?,
+    onRequestCameraPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onRetryArCoreInstall: () -> Unit,
+    onOpenScans: () -> Unit,
+    onCheckLastScan: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .padding(24.dp)
+            .fillMaxWidth(0.72f),
+        shape = RoundedCornerShape(18.dp),
+        color = SlateSurface,
+        border = BorderStroke(1.dp, SlateBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.CameraAlt,
+                contentDescription = null,
+                tint = SurveyCyan,
+                modifier = Modifier.size(36.dp),
+            )
+            when {
+                !hasCameraPermission -> {
+                    Text(
+                        text = stringResource(R.string.camera_permission_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.camera_permission_rationale),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onRequestCameraPermission,
+                            modifier = Modifier.testTag("grant_camera_button"),
+                        ) {
+                            Text(stringResource(R.string.grant_camera_permission))
+                        }
+                        OutlinedButton(onClick = onOpenAppSettings) {
+                            Text(stringResource(R.string.open_app_settings))
+                        }
+                    }
+                }
+                arSupportStatus == ArCoreSupportStatus.CHECKING -> {
+                    CircularProgressIndicator(color = SurveyCyan, modifier = Modifier.size(28.dp))
+                    Text(
+                        text = stringResource(R.string.arcore_checking),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = TextPrimary,
+                    )
+                }
+                arSupportStatus == ArCoreSupportStatus.NEEDS_INSTALL -> {
+                    Text(
+                        text = stringResource(R.string.arcore_install_required),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = TextPrimary,
+                    )
+                    Button(onClick = onRetryArCoreInstall) {
+                        Text(stringResource(R.string.arcore_install_button))
+                    }
+                }
+                else -> {
+                    Text(
+                        text = stringResource(R.string.arcore_unsupported_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = AmberGold,
+                    )
+                    Text(
+                        text = errorMessage ?: stringResource(R.string.arcore_unsupported_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onOpenScans) {
+                            Text(stringResource(R.string.browse_scans_offline))
+                        }
+                        OutlinedButton(onClick = onCheckLastScan) {
+                            Text(stringResource(R.string.action_check_last_scan))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatElapsedTime(elapsedMs: Long): String {
+    val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
+}

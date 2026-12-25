@@ -1,0 +1,300 @@
+package com.example.capture
+
+import android.os.Build
+import com.example.BuildConfig
+import com.example.data.ScanSettings
+import com.example.data.SegmentDirs
+import com.example.export.CameraIntrinsicsData
+import com.example.export.CapturedFrameRecord
+import com.example.export.DepthFrameRecord
+import com.example.export.GrayscalePngEncoder
+import com.example.export.NerfstudioFormatters
+import com.example.export.PlyVertex
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+sealed interface WriterCommand {
+    data class SaveFrame(
+        val segmentDirs: SegmentDirs,
+        val frameRecord: CapturedFrameRecord,
+        val nv21Bytes: ByteArray,
+        val imageWidth: Int,
+        val imageHeight: Int,
+        val depthRecord: DepthFrameRecord?,
+        val depthMm: ShortArray?,
+        val confidenceBytes: ByteArray?,
+        val currentSegmentFramesSnapshot: List<CapturedFrameRecord>,
+        val depthModeName: String,
+        val settings: ScanSettings,
+        val createdIsoUtc: String,
+        val totalDepthSavedSoFar: Int,
+    ) : WriterCommand
+
+    data class FinalizeSegment(
+        val segmentDirs: SegmentDirs,
+        val finalFrames: List<CapturedFrameRecord>,
+        val depthRecords: List<DepthFrameRecord>,
+        val defaultIntrinsics: CameraIntrinsicsData,
+        val plyVertices: List<PlyVertex>,
+        val depthModeName: String,
+        val settings: ScanSettings,
+        val createdIsoUtc: String,
+        val imageWidth: Int,
+        val imageHeight: Int,
+        val completion: CompletableDeferred<Boolean>,
+    ) : WriterCommand
+}
+
+/**
+ * Background IO pipeline with a strictly bounded queue so the ARCore/OpenGL live view
+ * stays smooth while photos, 16-bit depth PNGs, 8-bit confidence PNGs, CSVs,
+ * transforms.json, metadata.json, and points.ply are written incrementally to disk.
+ */
+class CaptureWriterPipeline(
+    private val onPhotoWritten: (frameNumber: Int) -> Unit,
+    private val onWriteError: (String) -> Unit,
+) {
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ScanCapture-IO").apply { priority = Thread.NORM_PRIORITY - 1 }
+    }
+    private val dispatcher = ioExecutor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+
+    // Bounded queue of 4 pending capture frames prevents memory blowup on high-res sensors
+    private val frameQueue = Channel<WriterCommand.SaveFrame>(capacity = 4)
+    private val controlQueue = Channel<WriterCommand.FinalizeSegment>(capacity = Channel.UNLIMITED)
+    private val pendingCount = AtomicInteger(0)
+
+    init {
+        scope.launch {
+            while (true) {
+                // Prioritize draining frame writes before finalizing a segment
+                val nextFrame = frameQueue.tryReceive().getOrNull()
+                if (nextFrame != null) {
+                    processSaveFrame(nextFrame)
+                    continue
+                }
+                val finalizeCmd = controlQueue.tryReceive().getOrNull()
+                if (finalizeCmd != null) {
+                    // Drain any frames that arrived before finalize
+                    while (true) {
+                        val queued = frameQueue.tryReceive().getOrNull() ?: break
+                        processSaveFrame(queued)
+                    }
+                    processFinalizeSegment(finalizeCmd)
+                    continue
+                }
+                // Suspend cleanly until either channel has work
+                kotlinx.coroutines.selects.select<Unit> {
+                    frameQueue.onReceive { cmd -> processSaveFrame(cmd) }
+                    controlQueue.onReceive { cmd ->
+                        while (true) {
+                            val queued = frameQueue.tryReceive().getOrNull() ?: break
+                            processSaveFrame(queued)
+                        }
+                        processFinalizeSegment(cmd)
+                    }
+                }
+            }
+        }
+    }
+
+    fun getPendingQueueSize(): Int = pendingCount.get()
+
+    /**
+     * Non-blocking enqueue from the ARCore frame callback.
+     * Returns false if the bounded queue is full (caller should drop frame and warn "Slow down").
+     */
+    fun tryEnqueueFrame(cmd: WriterCommand.SaveFrame): Boolean {
+        val result = frameQueue.trySend(cmd)
+        if (result.isSuccess) {
+            pendingCount.incrementAndGet()
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Waits for all queued writes in the segment to finish, then writes final anchor-corrected
+     * transforms.json, frames.csv, depth_info.csv, points.ply, and metadata.json.
+     */
+    suspend fun finalizeSegment(cmd: WriterCommand.FinalizeSegment): Boolean {
+        controlQueue.send(cmd)
+        return cmd.completion.await()
+    }
+
+    private fun processSaveFrame(cmd: WriterCommand.SaveFrame) {
+        try {
+            val baseName = NerfstudioFormatters.frameBaseName(cmd.frameRecord.frameNumber)
+            val jpegBytes = ImageProcessing.encodeNv21ToJpeg95(
+                nv21 = cmd.nv21Bytes,
+                width = cmd.imageWidth,
+                height = cmd.imageHeight,
+            )
+            val okPhoto = cmd.segmentDirs.imagesDir.writeBytes(
+                fileName = "$baseName.jpg",
+                mimeType = "image/jpeg",
+                bytes = jpegBytes,
+            )
+            if (!okPhoto) {
+                onWriteError("Failed writing $baseName.jpg")
+                return
+            }
+
+            // Write new Raw Depth (16-bit PNG, mm) & Confidence (8-bit PNG) if present on this frame
+            if (cmd.depthRecord != null && cmd.depthMm != null && cmd.confidenceBytes != null) {
+                val depthPng = GrayscalePngEncoder.encode16BitGrayscale(
+                    width = cmd.depthRecord.depthWidth,
+                    height = cmd.depthRecord.depthHeight,
+                    depthMm = cmd.depthMm,
+                )
+                val confPng = GrayscalePngEncoder.encode8BitGrayscale(
+                    width = cmd.depthRecord.depthWidth,
+                    height = cmd.depthRecord.depthHeight,
+                    values = cmd.confidenceBytes,
+                )
+                cmd.segmentDirs.depthDir.writeBytes(
+                    fileName = "$baseName.png",
+                    mimeType = "image/png",
+                    bytes = depthPng,
+                )
+                cmd.segmentDirs.confidenceDir.writeBytes(
+                    fileName = "$baseName.png",
+                    mimeType = "image/png",
+                    bytes = confPng,
+                )
+                cmd.segmentDirs.segmentDir.appendLine(
+                    fileName = "depth_info.csv",
+                    mimeType = "text/csv",
+                    headerIfNew = NerfstudioFormatters.DEPTH_INFO_CSV_HEADER,
+                    line = NerfstudioFormatters.formatDepthInfoCsvRow(cmd.depthRecord),
+                )
+            }
+
+            // Crash-safe incremental append to frames.csv
+            cmd.segmentDirs.segmentDir.appendLine(
+                fileName = "frames.csv",
+                mimeType = "text/csv",
+                headerIfNew = NerfstudioFormatters.FRAMES_CSV_HEADER,
+                line = NerfstudioFormatters.formatFrameCsvRow(cmd.frameRecord),
+            )
+
+            // Periodically flush transforms.json & metadata.json as we go so battery loss keeps the scan
+            val count = cmd.currentSegmentFramesSnapshot.size
+            if (count == 1 || count % 5 == 0) {
+                val transforms = NerfstudioFormatters.buildTransformsJson(
+                    frames = cmd.currentSegmentFramesSnapshot,
+                    defaultIntrinsics = cmd.frameRecord.intrinsics,
+                )
+                cmd.segmentDirs.segmentDir.writeText(
+                    fileName = "transforms.json",
+                    mimeType = "application/json",
+                    content = transforms,
+                )
+                val meta = NerfstudioFormatters.buildMetadataJson(
+                    phoneModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    androidVersion = Build.VERSION.RELEASE ?: "Unknown",
+                    androidSdkInt = Build.VERSION.SDK_INT,
+                    appVersionName = BuildConfig.VERSION_NAME,
+                    appVersionCode = BuildConfig.VERSION_CODE,
+                    imageWidth = cmd.imageWidth,
+                    imageHeight = cmd.imageHeight,
+                    depthMode = cmd.depthModeName,
+                    segmentIndex = cmd.segmentDirs.segmentIndex,
+                    createdIsoUtc = cmd.createdIsoUtc,
+                    settings = cmd.settings,
+                    photoCount = count,
+                    depthCount = cmd.totalDepthSavedSoFar,
+                    anchorCorrected = false,
+                )
+                cmd.segmentDirs.segmentDir.writeText(
+                    fileName = "metadata.json",
+                    mimeType = "application/json",
+                    content = meta,
+                )
+            }
+
+            onPhotoWritten(cmd.frameRecord.frameNumber)
+        } catch (e: Exception) {
+            onWriteError(e.message ?: "Disk write error")
+        } finally {
+            pendingCount.decrementAndGet()
+        }
+    }
+
+    private fun processFinalizeSegment(cmd: WriterCommand.FinalizeSegment) {
+        val success = try {
+            val segDir = cmd.segmentDirs.segmentDir
+            // 1. Final anchor-corrected transforms.json
+            val transformsJson = NerfstudioFormatters.buildTransformsJson(
+                frames = cmd.finalFrames,
+                defaultIntrinsics = cmd.defaultIntrinsics,
+            )
+            segDir.writeText("transforms.json", "application/json", transformsJson)
+
+            // 2. Final frames.csv containing both original and final anchor-corrected poses
+            val framesCsv = NerfstudioFormatters.buildFramesCsv(cmd.finalFrames)
+            segDir.writeText("frames.csv", "text/csv", framesCsv)
+
+            // 3. Final depth_info.csv (always written cleanly if depth records exist)
+            if (cmd.depthRecords.isNotEmpty()) {
+                val depthCsv = NerfstudioFormatters.buildDepthInfoCsv(cmd.depthRecords)
+                segDir.writeText("depth_info.csv", "text/csv", depthCsv)
+            }
+
+            // 4. Colored point cloud points.ply in exact ARCore world coordinates
+            val plyText = NerfstudioFormatters.buildPointsPly(cmd.plyVertices)
+            segDir.writeText("points.ply", "application/octet-stream", plyText)
+
+            // 5. Final metadata.json
+            val metadataJson = NerfstudioFormatters.buildMetadataJson(
+                phoneModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+                androidVersion = Build.VERSION.RELEASE ?: "Unknown",
+                androidSdkInt = Build.VERSION.SDK_INT,
+                appVersionName = BuildConfig.VERSION_NAME,
+                appVersionCode = BuildConfig.VERSION_CODE,
+                imageWidth = cmd.imageWidth,
+                imageHeight = cmd.imageHeight,
+                depthMode = cmd.depthModeName,
+                segmentIndex = cmd.segmentDirs.segmentIndex,
+                createdIsoUtc = cmd.createdIsoUtc,
+                settings = cmd.settings,
+                photoCount = cmd.finalFrames.size,
+                depthCount = cmd.depthRecords.size,
+                anchorCorrected = true,
+            )
+            segDir.writeText("metadata.json", "application/json", metadataJson)
+            true
+        } catch (e: Exception) {
+            onWriteError(e.message ?: "Failed finalizing segment")
+            false
+        }
+        cmd.completion.complete(success)
+    }
+
+    fun close() {
+        scope.cancel()
+        ioExecutor.shutdown()
+    }
+
+    companion object {
+        fun nowIsoUtc(): String {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            return fmt.format(Date())
+        }
+    }
+}
